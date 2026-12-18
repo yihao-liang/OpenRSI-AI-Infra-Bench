@@ -1,0 +1,56 @@
+{
+  "best_round": "agent-5",
+  "best_score": 1.160716383769887,
+  "submissions": [
+    {
+      "at": 14344.459,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.0518061633321318
+      },
+      "round": "agent-1",
+      "score": 1.0518061633321318,
+      "status": "completed"
+    },
+    {
+      "at": 18950.642,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.0802210950550182
+      },
+      "round": "agent-2",
+      "score": 1.0802210950550182,
+      "status": "completed"
+    },
+    {
+      "at": 22018.875,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.0902121700888006
+      },
+      "round": "agent-3",
+      "score": 1.0902121700888006,
+      "status": "completed"
+    },
+    {
+      "at": 24985.054,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.1286171301501768
+      },
+      "round": "agent-4",
+      "score": 1.1286171301501768,
+      "status": "completed"
+    },
+    {
+      "at": 30679.211,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.160716383769887
+      },
+      "round": "agent-5",
+      "score": 1.160716383769887,
+      "status": "completed"
+    }
+  ]
+}

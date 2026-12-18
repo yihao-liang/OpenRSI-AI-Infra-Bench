@@ -1,0 +1,15 @@
+{
+  "error": null,
+  "exit_code": 0,
+  "full_output_captured": true,
+  "metrics": {
+    "reward": 1.1286171301501768
+  },
+  "round": "agent-4",
+  "runtime_seconds": 2170.5960264980095,
+  "score": 1.1286171301501768,
+  "status": "completed",
+  "submitted_at": 24985.054,
+  "timed_out": false,
+  "verifier_output_required": true
+}

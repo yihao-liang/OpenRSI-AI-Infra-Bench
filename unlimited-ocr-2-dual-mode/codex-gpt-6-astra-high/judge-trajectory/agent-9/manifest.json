@@ -1,0 +1,26 @@
+{
+  "files": [
+    {
+      "bytes": 9027,
+      "offset": 0,
+      "path": "agent_prompt.md",
+      "previous_size": 9027,
+      "sha256": "5100660ead910a7661fdfb5c548c3e1db030e5a2be50a34be01fda90f14acb3a",
+      "source_size": 9027,
+      "truncated": false
+    },
+    {
+      "bytes": 2409199,
+      "offset": 0,
+      "path": "agent_output.txt",
+      "previous_size": 1734745,
+      "sha256": "5f421cccc91c69bbaa532e010f478dc5cad20f23a02eab5e9cf7950c72e324e7",
+      "source_size": 2409199,
+      "truncated": false
+    }
+  ],
+  "limit_bytes": 268435456,
+  "previous_round_id": "agent-8",
+  "round_id": "agent-9",
+  "schema_version": 1
+}

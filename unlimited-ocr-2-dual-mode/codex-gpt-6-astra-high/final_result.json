@@ -1,0 +1,17 @@
+{
+  "agent": "codex",
+  "agent_exit_code": -9,
+  "agent_runtime_seconds": 28811.500005195965,
+  "best_rewards": {
+    "reward": 1.128875552813006
+  },
+  "best_round": "agent-11",
+  "best_score": 1.128875552813006,
+  "first_submission_seconds": 781.9351884499192,
+  "model": "gpt-6-astra",
+  "runtime_seconds": 30174.778259436018,
+  "status": "completed",
+  "timed_out": true,
+  "timeout_seconds": 28800.0,
+  "total_rounds": 11
+}

@@ -1,0 +1,1744 @@
+diff -ruN a/candidate.yaml b/candidate.yaml
+--- a/candidate.yaml
++++ b/candidate.yaml
+@@ -1 +1,3 @@
+-{}
++tokenizer_worker_num: 4
++mm_processor_worker_num: 2
++mm_io_worker_num: 2
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/sam_relpos_attn.py b/sglang/python/sglang/kernels/ops/attention/sam_relpos_attn.py
+--- a/sglang/python/sglang/kernels/ops/attention/sam_relpos_attn.py
++++ b/sglang/python/sglang/kernels/ops/attention/sam_relpos_attn.py
+@@ -0,0 +1,257 @@
++"""Fused SAM attention with decomposed relative-position bias.
++
++Computes ``softmax(q k^T * scale + bf16(rel_h[i, kh(j)] + rel_w[i, kw(j)])) v``
++without materializing the ``[B, heads, N, N]`` bias. The bias sum is rounded
++to bf16 exactly like the materialized mask it replaces.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _sam_relpos_attn_kernel(
++    Q,
++    K,
++    V,
++    RH,
++    RW,
++    O,
++    stride_qb,
++    stride_qn,
++    stride_qh,
++    stride_kb,
++    stride_kn,
++    stride_kh,
++    stride_vb,
++    stride_vn,
++    stride_vh,
++    stride_rhb,
++    stride_rhn,
++    stride_rwb,
++    stride_rwn,
++    stride_ob,
++    stride_on,
++    stride_oh,
++    N,
++    KW,
++    NUM_HEADS,
++    qk_scale,
++    KH,
++    HEAD_DIM: tl.constexpr,
++    KH_P: tl.constexpr,
++    KW_P: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    pid_m = tl.program_id(0)
++    pid_bh = tl.program_id(1)
++    b = pid_bh // NUM_HEADS
++    h = pid_bh % NUM_HEADS
++
++    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offs_d = tl.arange(0, HEAD_DIM)
++    m_mask = offs_m < N
++
++    q = tl.load(
++        Q + b * stride_qb + h * stride_qh + offs_m[:, None] * stride_qn + offs_d[None, :],
++        mask=m_mask[:, None],
++        other=0.0,
++    )
++    # Bias rows for this query block, loaded once. The per-key gather
++    # rel_h[i, kh(j)] + rel_w[i, kw(j)] runs on tensor cores as products with
++    # one-hot selectors, which reproduce the gathered bf16 values exactly.
++    offs_ch = tl.arange(0, KH_P)
++    offs_cw = tl.arange(0, KW_P)
++    rh = tl.load(
++        RH + pid_bh * stride_rhb + offs_m[:, None] * stride_rhn + offs_ch[None, :],
++        mask=m_mask[:, None] & (offs_ch[None, :] < KH),
++        other=0.0,
++    )
++    rw = tl.load(
++        RW + pid_bh * stride_rwb + offs_m[:, None] * stride_rwn + offs_cw[None, :],
++        mask=m_mask[:, None] & (offs_cw[None, :] < KW),
++        other=0.0,
++    )
++    k_base = K + b * stride_kb + h * stride_kh
++    v_base = V + b * stride_vb + h * stride_vh
++
++    m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
++    LOG2E: tl.constexpr = 1.4426950408889634
++
++    for start_n in range(0, N, BLOCK_N):
++        offs_n = start_n + tl.arange(0, BLOCK_N)
++        n_mask = offs_n < N
++        k = tl.load(
++            k_base + offs_n[None, :] * stride_kn + offs_d[:, None],
++            mask=n_mask[None, :],
++            other=0.0,
++        )
++        s = tl.dot(q, k)
++        kh = offs_n // KW
++        kw = offs_n - kh * KW
++        sel_h = tl.where(offs_ch[:, None] == kh[None, :], 1.0, 0.0).to(rh.dtype)
++        sel_w = tl.where(offs_cw[:, None] == kw[None, :], 1.0, 0.0).to(rw.dtype)
++        bias = tl.dot(rh, sel_h, tl.dot(rw, sel_w))
++        # The materialized mask this replaces held bf16(rel_h + rel_w).
++        bias = bias.to(rh.dtype).to(tl.float32)
++        # Same order as the mem-efficient kernel this replaces: scaled score plus
++        # bias, then the log2e scale, a running max and exp2 against it.
++        s = tl.fma(s, qk_scale, bias) * LOG2E
++        s = tl.where(n_mask[None, :], s, float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, axis=1))
++        p = tl.exp2(s - m_new[:, None])
++        alpha = tl.exp2(m_i - m_new)
++        l_i = l_i * alpha + tl.sum(p, axis=1)
++        acc = acc * alpha[:, None]
++        v = tl.load(
++            v_base + offs_n[:, None] * stride_vn + offs_d[None, :],
++            mask=n_mask[:, None],
++            other=0.0,
++        )
++        acc = tl.dot(p.to(v.dtype), v, acc)
++        m_i = m_new
++
++    acc = acc * (1.0 / l_i)[:, None]
++    tl.store(
++        O + b * stride_ob + h * stride_oh + offs_m[:, None] * stride_on + offs_d[None, :],
++        acc.to(O.dtype.element_ty),
++        mask=m_mask[:, None],
++    )
++
++
++def sam_relpos_attention(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    rel_h: torch.Tensor,
++    rel_w: torch.Tensor,
++    key_w: int,
++    scale: float,
++    out: torch.Tensor,
++) -> torch.Tensor:
++    """q/k/v: [B, N, heads, D] (any batch/token/head strides, unit dim stride).
++
++    rel_h: [B*heads, N, KH], rel_w: [B*heads, N, KW] (unit last stride).
++    out:   [B, N, heads, D].
++    """
++    B, N, H, D = q.shape
++    assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
++    assert rel_h.stride(-1) == 1 and rel_w.stride(-1) == 1
++    # Tuned on H100 for the SAM shapes: 64x64 global, 40x40 tile, 14x14 window.
++    if N >= 2048:
++        BLOCK_M, BLOCK_N, warps, stages = 128, 64, 4, 3
++    elif N >= 1024:
++        BLOCK_M, BLOCK_N, warps, stages = 64, 64, 4, 2
++    else:
++        BLOCK_M, BLOCK_N, warps, stages = 64, 64, 4, 3
++    grid = (triton.cdiv(N, BLOCK_M), B * H)
++    _sam_relpos_attn_kernel[grid](
++        q,
++        k,
++        v,
++        rel_h,
++        rel_w,
++        out,
++        q.stride(0),
++        q.stride(1),
++        q.stride(2),
++        k.stride(0),
++        k.stride(1),
++        k.stride(2),
++        v.stride(0),
++        v.stride(1),
++        v.stride(2),
++        rel_h.stride(0),
++        rel_h.stride(1),
++        rel_w.stride(0),
++        rel_w.stride(1),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        N,
++        key_w,
++        H,
++        scale,
++        rel_h.shape[-1],
++        HEAD_DIM=D,
++        KH_P=max(16, triton.next_power_of_2(rel_h.shape[-1])),
++        KW_P=max(16, triton.next_power_of_2(key_w)),
++        BLOCK_M=BLOCK_M,
++        BLOCK_N=BLOCK_N,
++        num_warps=warps,
++        num_stages=stages,
++    )
++    return out
++
++
++@triton.jit
++def _relpos_bias_kernel(
++    RH,
++    RW,
++    OUT,
++    H,
++    Q,
++    sh_b,
++    sh_h,
++    sh_q,
++    sh_k,
++    sw_b,
++    sw_h,
++    sw_q,
++    sw_k,
++    KH: tl.constexpr,
++    KW: tl.constexpr,
++    ROW_STRIDE: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    q = row % Q
++    bh = row // Q
++    h = bh % H
++    b = bh // H
++    offs = tl.arange(0, BLOCK)
++    mask = offs < KH * KW
++    kh = offs // KW
++    kw = offs - kh * KW
++    vh = tl.load(RH + b * sh_b + h * sh_h + q * sh_q + kh * sh_k, mask=mask, other=0.0)
++    vw = tl.load(RW + b * sw_b + h * sw_h + q * sw_q + kw * sw_k, mask=mask, other=0.0)
++    # fp32 sum rounded once to bf16, as torch's bf16 add does.
++    v = (vh.to(tl.float32) + vw.to(tl.float32)).to(OUT.dtype.element_ty)
++    tl.store(OUT + row.to(tl.int64) * ROW_STRIDE + offs, v, mask=mask)
++
++
++def relpos_bias(rel_h: torch.Tensor, rel_w: torch.Tensor) -> torch.Tensor:
++    """``(rel_h + rel_w)`` for rel_h [B, H, Q, KH, 1] and rel_w [B, H, Q, 1, KW],
++    returned as [B, H, Q, KH * KW] (any input strides)."""
++    B, H, Q, KH, _ = rel_h.shape
++    KW = rel_w.shape[-1]
++    # Rows padded to 16 elements: SDPA's mem-efficient path takes an aligned
++    # mask view as is instead of padding a copy of it.
++    row_stride = -(-(KH * KW) // 16) * 16
++    buf = torch.empty((B, H, Q, row_stride), dtype=rel_h.dtype, device=rel_h.device)
++    out = buf[..., : KH * KW]
++    _relpos_bias_kernel[(B * H * Q,)](
++        rel_h,
++        rel_w,
++        out,
++        H,
++        Q,
++        rel_h.stride(0),
++        rel_h.stride(1),
++        rel_h.stride(2),
++        rel_h.stride(3),
++        rel_w.stride(0),
++        rel_w.stride(1),
++        rel_w.stride(2),
++        rel_w.stride(4),
++        KH=KH,
++        KW=KW,
++        ROW_STRIDE=row_stride,
++        BLOCK=triton.next_power_of_2(KH * KW),
++        num_warps=2,
++    )
++    return out
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/decode_meta.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/decode_meta.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/decode_meta.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/decode_meta.py
+@@ -128,6 +128,7 @@
+     max_block,
+     BS: tl.constexpr,
+     CHUNK: tl.constexpr,
++    TAIL: tl.constexpr = 1024,
+ ):
+     """Build ``allow = same_page | open_row``; needs a full-row reduction, so two scans.
+ 
+@@ -141,8 +142,11 @@
+     off_b = tl.arange(0, BS)
+ 
+     # Count matches explicitly; Python ``not`` does not negate a Triton scalar.
++    # Both scans stop at the live block count: every later column has
++    # ``in_w == False``, so it adds no match and its output is ``open_row``.
++    n_live = tl.minimum(W, (seq + BS - 1) // BS)
+     n_same = tl.zeros((), dtype=tl.int32)
+-    for c0 in tl.range(0, W, CHUNK):
++    for c0 in tl.range(0, n_live, CHUNK):
+         w = c0 + off_c
+         in_w = (w < W) & (w * BS < seq)
+         pages = tl.load(bt_ptr + r * stride_bt_r + w, mask=in_w, other=0).to(tl.int64)
+@@ -156,7 +160,7 @@
+         n_same += tl.sum(same.to(tl.int32), axis=0)
+ 
+     open_row = (qp < 0) | (n_same == 0)
+-    for c0 in tl.range(0, max_block, CHUNK):
++    for c0 in tl.range(0, n_live, CHUNK):
+         w = c0 + off_c
+         in_out = w < max_block
+         in_w = (w < W) & (w * BS < seq)
+@@ -175,6 +179,13 @@
+             (same | open_row).to(tl.int8),
+             mask=in_out,
+         )
++    # Past the live chunks every column is open_row.
++    tail0 = ((n_live + CHUNK - 1) // CHUNK) * CHUNK
++    off_t = tl.arange(0, TAIL)
++    fill = tl.full((TAIL,), 0, tl.int8) + open_row.to(tl.int8)
++    for c0 in tl.range(tail0, max_block, TAIL):
++        w = c0 + off_t
++        tl.store(out_ptr + r * stride_out_r + w, fill, mask=w < max_block)
+ 
+ 
+ @triton.jit
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
+@@ -129,6 +129,7 @@
+             x_ptr,
+             o_ptr,
+             base,
++            obase,
+             cos_ptr,
+             sin_ptr,
+             crow,
+@@ -156,7 +157,7 @@
+             u = v.to(tl.uint32, bitcast=True)
+             u = u + 0x7FFF + ((u >> 16) & 1)
+             o = (u & 0xFFFF0000).to(tl.float32, bitcast=True).to(x.dtype)
+-            tl.store(o_ptr + base + d, o)
++            tl.store(o_ptr + obase + d, o)
+ 
+         @triton.jit
+         def _k2(
+@@ -170,6 +171,8 @@
+             ny,
+             sx,
+             sy,
++            sox,
++            soy,
+             sc,
+             HD: tl.constexpr,
+             HALF: tl.constexpr,
+@@ -180,12 +183,23 @@
+             h = pid % total
+             crow = row * sc
+             if h < nx:
+-                _row(x_ptr, ox_ptr, row * sx + h * HD, cos_ptr, sin_ptr, crow, HD, HALF)
++                _row(
++                    x_ptr,
++                    ox_ptr,
++                    row * sx + h * HD,
++                    row * sox + h * HD,
++                    cos_ptr,
++                    sin_ptr,
++                    crow,
++                    HD,
++                    HALF,
++                )
+             else:
+                 _row(
+                     y_ptr,
+                     oy_ptr,
+                     row * sy + (h - nx) * HD,
++                    row * soy + (h - nx) * HD,
+                     cos_ptr,
+                     sin_ptr,
+                     crow,
+@@ -205,8 +219,10 @@
+         and y.dtype == torch.bfloat16
+         and t > 0
+         and y.shape[0] == t
+-        and x.is_contiguous()
+-        and y.is_contiguous()
++        and x.dim() == 2
++        and y.dim() == 2
++        and x.stride(1) == 1
++        and y.stride(1) == 1
+         and cos.is_contiguous()
+         and sin.is_contiguous()
+         and cos.dtype == x.dtype
+@@ -236,8 +252,9 @@
+         )
+     nx = x.shape[1] // head_dim
+     ny = y.shape[1] // head_dim
+-    ox = torch.empty_like(x)
+-    oy = torch.empty_like(y)
++    # Inputs may be column slices of a fused projection; outputs are dense.
++    ox = torch.empty(x.shape, dtype=x.dtype, device=x.device)
++    oy = torch.empty(y.shape, dtype=y.dtype, device=y.device)
+     _get_rope_kernel_pair()[(t * (nx + ny),)](
+         x,
+         ox,
+@@ -249,6 +266,8 @@
+         ny,
+         x.stride(0),
+         y.stride(0),
++        ox.stride(0),
++        oy.stride(0),
+         cos.stride(0),
+         HD=head_dim,
+         HALF=head_dim // 2,
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
+@@ -881,7 +881,8 @@
+     cu = cu_seqlens_q.to(device=device, dtype=torch.int64)
+     q_lens = cu[1:] - cu[:-1]
+     r = torch.arange(q_lens.numel(), device=device)
+-    row2req = torch.repeat_interleave(r, q_lens).to(torch.int32)
++    # A host-known row count lets repeat_interleave size its output without a sync.
++    row2req = torch.repeat_interleave(r, q_lens, output_size=total_q).to(torch.int32)
+     if out is not None:
+         n = row2req.shape[0]
+         assert out.shape[0] >= n
+diff -ruN a/sglang/python/sglang/srt/configs/unlimited_ocr.py b/sglang/python/sglang/srt/configs/unlimited_ocr.py
+--- a/sglang/python/sglang/srt/configs/unlimited_ocr.py
++++ b/sglang/python/sglang/srt/configs/unlimited_ocr.py
+@@ -1,8 +1,6 @@
+ """Standalone UNLIMITED-OCR configuration and HF processor."""
+ 
+-import hashlib
+ import math
+-from collections import OrderedDict
+ from typing import Dict, List, Optional, Tuple
+ 
+ import torch
+@@ -90,29 +88,6 @@
+     return processed_images, target_aspect_ratio
+ 
+ 
+-# Per tokenizer-worker memo of preprocessed pages (see _preprocess_page). Every
+-# window of a document runs in the one worker that received the document.
+-_PAGE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+-# Arbitrary; enough for the lookahead pages of a few concurrent documents.
+-_PAGE_CACHE_SIZE = 64
+-
+-
+-def _page_cache_key(image, cropping, base_size, image_size, v2_layout):
+-    """Content key of a decoded page, or None for inputs that are not PIL images."""
+-    if not isinstance(image, Image.Image):
+-        return None
+-    digest = hashlib.blake2b(image.tobytes(), digest_size=16).digest()
+-    return (
+-        digest,
+-        image.size,
+-        image.mode,
+-        bool(cropping),
+-        base_size,
+-        image_size,
+-        v2_layout,
+-    )
+-
+-
+ class UnlimitedOCRHFProcessor(ProcessorMixin):
+     """HuggingFace-style processor for UNLIMITED-OCR (OCR mode)."""
+ 
+@@ -378,16 +353,11 @@
+         return prepare
+ 
+     def _preprocess_page(self, image, *, cropping, base_size, image_size, v2_layout):
+-        """Global view, local crops and tile grid of one page, memoised.
++        """Global view, local crops and tile grid of one page.
+ 
+-        A split document sends each page twice, as one window's lookahead and
+-        the next window's first page; the second time it is a cache hit.
++        Every page is preprocessed from its own pixels: no memo across requests
++        (hashing a decoded page also held the GIL for milliseconds).
+         """
+-        key = _page_cache_key(image, cropping, base_size, image_size, v2_layout)
+-        hit = _PAGE_CACHE.get(key) if key is not None else None
+-        if hit is not None:
+-            _PAGE_CACHE.move_to_end(key)
+-            return hit
+         img_w, img_h = get_image_size(image)
+         if img_w <= 640 and img_h <= 640:
+             crop_ratio = [1, 1]
+@@ -418,12 +388,7 @@
+             per_image_crops = [self.image_transform(crop) for crop in images_crop_raw]
+         else:
+             per_image_crops = []
+-        out = (self.image_transform(global_view), per_image_crops, crop_ratio)
+-        if key is not None:
+-            _PAGE_CACHE[key] = out
+-            while len(_PAGE_CACHE) > _PAGE_CACHE_SIZE:
+-                _PAGE_CACHE.popitem(last=False)
+-        return out
++        return (self.image_transform(global_view), per_image_crops, crop_ratio)
+ 
+     def tokenize_with_images(
+         self,
+diff -ruN a/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/coord_rows.py b/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/coord_rows.py
+--- a/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/coord_rows.py
++++ b/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/coord_rows.py
+@@ -0,0 +1,167 @@
++"""Triton form of ``PageCoordState._rows``: state-row lookup and LRU allocation.
++
++The torch version runs ~20 small kernels over the whole state table every
++decode step (compare / any / argmax / argsort / index_put). Here one kernel
++matches every batch row's key in parallel and one program applies the stamp
++refresh, LRU victim pick, duplicate folding and row resets in batch order.
++
++Victims are taken in ascending ``(prio, row index)`` order, which is the order
++a stable sort of the priorities gives.
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++_I64_MAX = tl.constexpr(9223372036854775807)
++
++
++@triton.jit
++def _match_kernel(
++    bt_ptr,
++    stride_bt,
++    key_ptr,
++    n,
++    row_ptr,
++    matched_ptr,
++    NP: tl.constexpr,
++):
++    r = tl.program_id(0)
++    k = tl.load(bt_ptr + r * stride_bt).to(tl.int64)
++    idx = tl.arange(0, NP)
++    inb = idx < n
++    tab = tl.load(key_ptr + idx, mask=inb, other=-1)
++    eq = (tab == k) & (tab >= 0) & inb
++    first = tl.min(tl.where(eq, idx, NP), axis=0)
++    matched = first < NP
++    tl.store(row_ptr + r, tl.where(matched, first, 0).to(tl.int64))
++    tl.store(matched_ptr + r, matched.to(tl.int32))
++
++
++@triton.jit
++def _rows_kernel(
++    bt_ptr,
++    stride_bt,
++    start_ptr,
++    R,
++    key_ptr,
++    stamp_ptr,
++    marker_ptr,
++    pp_ptr,
++    cnt_ptr,
++    stride_cnt,
++    step_ptr,
++    row_ptr,
++    matched_ptr,
++    target_ptr,
++    n,
++    dummy,
++    NP: tl.constexpr,
++    RP: tl.constexpr,
++    PAGES: tl.constexpr,
++    PAGES_P: tl.constexpr,
++):
++    step = tl.load(step_ptr) + 1
++    tl.store(step_ptr, step)
++
++    offs_r = tl.arange(0, RP)
++    in_r = offs_r < R
++    keys = tl.load(bt_ptr + offs_r * stride_bt, mask=in_r, other=-1).to(tl.int64)
++    matched = tl.load(matched_ptr + offs_r, mask=in_r, other=1) != 0
++    row = tl.load(row_ptr + offs_r, mask=in_r, other=0)
++
++    # Refresh kept rows' stamps before picking victims (alloc rows hit dummy).
++    keep = tl.where(matched, row, dummy)
++    tl.store(stamp_ptr + keep, tl.zeros((RP,), tl.int64) + step, mask=in_r)
++    tl.debug_barrier()
++
++    target = row
++    n_alloc = tl.sum((in_r & ~matched).to(tl.int32), axis=0)
++    if n_alloc > 0:
++        idx = tl.arange(0, NP)
++        inb = idx < n
++        key = tl.load(key_ptr + idx, mask=inb, other=-1)
++        stamp = tl.load(stamp_ptr + idx, mask=inb, other=0)
++        # Free rows first (-1), then oldest stamp; the scratch row and the
++        # padding lanes last.
++        prio = tl.where(key >= 0, stamp, -1)
++        prio = tl.where((idx == dummy) | (~inb), _I64_MAX, prio)
++        # The k-th allocating row takes the k-th victim (k < max_reqs always:
++        # a batch is far smaller than the state table).
++        taken = idx < 0
++        for r in range(R):
++            m = tl.load(matched_ptr + r)
++            if m == 0:
++                mn = tl.min(tl.where(taken, _I64_MAX, prio), axis=0)
++                v = tl.min(tl.where((~taken) & (prio == mn), idx, NP), axis=0)
++                taken = taken | (idx == v)
++                target = tl.where(offs_r == r, v.to(tl.int64), target)
++
++    # Fold repeated keys (warmup batches) onto their first occurrence.
++    first = tl.zeros((RP,), tl.int32) + RP
++    for r2 in range(R):
++        k2 = tl.load(bt_ptr + r2 * stride_bt).to(tl.int64)
++        first = tl.where((keys == k2) & (offs_r > r2) & (first == RP), r2, first)
++    for r2 in range(R):
++        t2 = tl.sum(tl.where(offs_r == r2, target, 0), axis=0)
++        target = tl.where(first == r2, t2, target)
++    tl.store(target_ptr + offs_r, target, mask=in_r)
++
++    fresh = tl.load(start_ptr + offs_r, mask=in_r, other=1) <= 0
++    need = (~matched) | fresh
++    w = tl.where(need, target, dummy)
++    tl.store(key_ptr + w, keys, mask=in_r)
++    tl.store(stamp_ptr + w, tl.zeros((RP,), tl.int64) + step, mask=in_r)
++    tl.store(marker_ptr + w, tl.zeros((RP,), tl.int32), mask=in_r)
++    tl.store(pp_ptr + w, tl.zeros((RP,), tl.int32), mask=in_r)
++    offs_p = tl.arange(0, PAGES_P)
++    tl.store(
++        cnt_ptr + w[:, None] * stride_cnt + offs_p[None, :],
++        tl.zeros((RP, PAGES_P), tl.int32),
++        mask=in_r[:, None] & (offs_p[None, :] < PAGES),
++    )
++    tl.debug_barrier()
++    tl.store(key_ptr + dummy, -1)
++
++
++def coord_rows(state, block_table: torch.Tensor, start_pos: torch.Tensor) -> torch.Tensor:
++    """Same rows and state updates as ``PageCoordState._rows``."""
++    R = int(block_table.shape[0])
++    n = int(state.key.shape[0])
++    device = state.key.device
++    if state._step_t is None:
++        state._step_t = torch.zeros((), dtype=torch.int64, device=device)
++    row = torch.empty(R, dtype=torch.int64, device=device)
++    matched = torch.empty(R, dtype=torch.int32, device=device)
++    target = torch.empty(R, dtype=torch.int64, device=device)
++    np_ = triton.next_power_of_2(n)
++    start = start_pos.to(torch.int64)
++    _match_kernel[(R,)](
++        block_table, block_table.stride(0), state.key, n, row, matched, NP=np_
++    )
++    _rows_kernel[(1,)](
++        block_table,
++        block_table.stride(0),
++        start,
++        R,
++        state.key,
++        state.stamp,
++        state.st_marker,
++        state.st_pp,
++        state.cnt,
++        state.cnt.stride(0),
++        state._step_t,
++        row,
++        matched,
++        target,
++        n,
++        state._dummy,
++        NP=np_,
++        RP=max(16, triton.next_power_of_2(R)),
++        PAGES=state.max_pages,
++        PAGES_P=triton.next_power_of_2(state.max_pages),
++        num_warps=8,
++    )
++    return target
+diff -ruN a/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/page2d_rope.py b/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/page2d_rope.py
+--- a/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/page2d_rope.py
++++ b/sglang/python/sglang/srt/layers/attention/unlimited_dash_ops/page2d_rope.py
+@@ -175,6 +175,13 @@
+ 
+         Device-side writes and counters keep CUDA graph replay safe.
+         """
++        if self.key.is_cuda and block_table.is_cuda:
++            # Same rows and state updates in two launches instead of ~20.
++            from sglang.srt.layers.attention.unlimited_dash_ops.coord_rows import (
++                coord_rows,
++            )
++
++            return coord_rows(self, block_table, start_pos)
+         step = self._step_counter()
+         keys = block_table[:, 0].to(torch.int64)
+         fresh = start_pos.to(torch.int64) <= 0
+diff -ruN a/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py b/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
+--- a/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
++++ b/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
+@@ -1352,6 +1352,7 @@
+                 cu_seqlens_q=md.cu_seqlens_q,
+                 device=self.device,
+                 out=row2req_out,
++                total_q=None if md.use_prefill_twin else int(idx_q.shape[0]),
+             )
+         kbar_refresh_tail(
+             kv_cache=kv,
+diff -ruN a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
+--- a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
++++ b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
+@@ -0,0 +1,180 @@
++{
++  "1": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 5
++  },
++  "2": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "4": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "8": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 2,
++    "num_stages": 2
++  },
++  "12": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "16": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "24": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "32": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "40": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "48": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "56": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "64": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1
++  },
++  "65": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 8
++  },
++  "128": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 3
++  },
++  "256": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 3
++  },
++  "512": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 3
++  },
++  "1024": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 4
++  },
++  "1536": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 5
++  },
++  "2048": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 5
++  },
++  "3072": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 5
++  },
++  "4096": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 5
++  },
++  "6144": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 4
++  },
++  "8192": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 5
++  },
++  "12288": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 4
++  },
++  "16384": {
++    "BLOCK_SIZE_M": 128,
++    "BLOCK_SIZE_N": 256,
++    "BLOCK_SIZE_K": 32,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 8,
++    "num_stages": 4
++  }
++}
+\ No newline at end of file
+diff -ruN a/sglang/python/sglang/srt/managers/mm_schedule.py b/sglang/python/sglang/srt/managers/mm_schedule.py
+--- a/sglang/python/sglang/srt/managers/mm_schedule.py
++++ b/sglang/python/sglang/srt/managers/mm_schedule.py
+@@ -185,6 +185,17 @@
+         """The held ``[token_count, hidden]`` embedding of an item, or None."""
+ 
+ 
++def _lookup_prefetched(
++    prefetched: PrefetchedEmbeddingFunc,
++    item: MultimodalDataItem,
++    token_count: int,
++) -> Optional[torch.Tensor]:
++    by_item = getattr(prefetched, "prefetched_item", None)
++    if by_item is not None:
++        return by_item(item, token_count)
++    return prefetched.prefetched(item.cache_key, token_count)
++
++
+ def _prefetched_source(
+     data_embedding_func: DataEmbeddingFunc,
+ ) -> Optional[PrefetchedEmbeddingFunc]:
+@@ -259,6 +270,14 @@
+     }
+ 
+ 
++try:
++    from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
++        take_pinned_feature as _take_pinned_feature,
++    )
++except Exception:  # pragma: no cover - optional model support
++    _take_pinned_feature = None
++
++
+ def _move_items_to_device(
+     items: List[MultimodalDataItem],
+     device: torch.device,
+@@ -277,6 +296,11 @@
+     if defer_move:
+         return
+     for item in items:
++        if _take_pinned_feature is not None:
++            # A byte-identical pinned copy staged off-thread: the upload is async.
++            staged = _take_pinned_feature(item)
++            if staged is not None:
++                item.feature = staged
+         if isinstance(item.feature, torch.Tensor) and item.feature.device != device:
+             item.feature = item.feature.to(device, non_blocking=True)
+ 
+@@ -422,7 +446,7 @@
+             if cache_key in hash_to_embedding:
+                 continue
+             if prefetched is not None:
+-                early = prefetched.prefetched(item.cache_key, expected_token_count)
++                early = _lookup_prefetched(prefetched, item, expected_token_count)
+                 if early is not None:
+                     hash_to_embedding[cache_key] = early
+                     continue
+@@ -514,7 +538,7 @@
+     prefetched = _prefetched_source(data_embedding_func)
+     for idx, item, expected_token_count in overlapping:
+         if prefetched is not None:
+-            early = prefetched.prefetched(item.cache_key, expected_token_count)
++            early = _lookup_prefetched(prefetched, item, expected_token_count)
+             if early is not None:
+                 cached_embeddings[idx] = early
+                 continue
+diff -ruN a/sglang/python/sglang/srt/managers/scheduler.py b/sglang/python/sglang/srt/managers/scheduler.py
+--- a/sglang/python/sglang/srt/managers/scheduler.py
++++ b/sglang/python/sglang/srt/managers/scheduler.py
+@@ -2266,6 +2266,18 @@
+             batch = plan.batch_to_run
+             self.cur_batch_for_debug = batch
+ 
++            # A prefill's launch holds this thread for tens of milliseconds: hand
++            # out the last decode step's tokens first instead of after it.
++            process_before_launch = (
++                batch is not None
++                and self.last_batch is not None
++                and not process_last_batch_early
++                and batch.forward_mode.is_extend()
++                and not self.require_mlp_sync
++            )
++            if process_before_launch:
++                pop_and_process()
++
+             # Launch the current batch
+             if batch:
+                 batch_result = self.run_batch(batch)
+@@ -2278,7 +2290,7 @@
+ 
+             # Process the last batch
+             if self.last_batch:
+-                if not process_last_batch_early:
++                if not process_last_batch_early and not process_before_launch:
+                     pop_and_process()
+             elif batch is None:
+                 # When the server is idle, do self-check and re-init some states
+diff -ruN a/sglang/python/sglang/srt/model_executor/model_runner.py b/sglang/python/sglang/srt/model_executor/model_runner.py
+--- a/sglang/python/sglang/srt/model_executor/model_runner.py
++++ b/sglang/python/sglang/srt/model_executor/model_runner.py
+@@ -499,8 +499,12 @@
+         self.init_torch_distributed()
+ 
+         # Init forward stream for overlap schedule
++        stream_priority = envs.SGLANG_PLB_STREAM_PRIORITY.get()
++        if stream_priority == 0 and self.device == "cuda":
++            # Forward kernels go ahead of side-stream work (early vision encodes).
++            stream_priority = torch.cuda.Stream.priority_range()[1]
+         self.forward_stream = torch.get_device_module(self.device).Stream(
+-            priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
++            priority=stream_priority
+         )
+ 
+         # Read-done mailbox: the scheduler's WAR barrier reads it from the runner
+diff -ruN a/sglang/python/sglang/srt/models/deepseek_ocr.py b/sglang/python/sglang/srt/models/deepseek_ocr.py
+--- a/sglang/python/sglang/srt/models/deepseek_ocr.py
++++ b/sglang/python/sglang/srt/models/deepseek_ocr.py
+@@ -21,6 +21,7 @@
+ 
+ import copy
+ import logging
++import os
+ from array import array
+ from functools import partial
+ from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
+@@ -31,6 +32,10 @@
+ from torch import Tensor, nn
+ from transformers.models.vitdet.modeling_vitdet import get_rel_pos
+ 
++from sglang.kernels.ops.attention.sam_relpos_attn import (
++    relpos_bias,
++    sam_relpos_attention,
++)
+ from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
+     can_use_sam_rel_pos_bias,
+     sam_rel_pos_bias,
+@@ -400,6 +405,8 @@
+ 
+ 
+ _REL_POS_CACHE: dict = {}
++# Fused rel-pos flash attention for SAM (moves outputs slightly vs. the stock path).
++_FUSED_SAM_ATTN = os.environ.get("SGLANG_UOCR_FUSED_SAM_ATTN", "0") == "1"
+ 
+ 
+ def clear_sam_rel_pos_cache() -> None:
+@@ -496,6 +503,8 @@
+         # q, k, v with shape (B, nHead, H * W, C), views of the qkv output.
+         qkv = self.qkv(x).view(B, H * W, 3, self.num_heads, -1)
+         q, k, v = qkv.unbind(2)
++        if _FUSED_SAM_ATTN and self.use_rel_pos and x.is_cuda and q.shape[-1] in (32, 64, 128):
++            return self._fused_rel_pos_forward(q, k, v, B, H, W)
+         q = q.permute(0, 2, 1, 3)
+         k = k.permute(0, 2, 1, 3)
+         v = v.permute(0, 2, 1, 3)
+@@ -531,9 +540,35 @@
+ 
+         return x
+ 
++    def _fused_rel_pos_forward(self, q, k, v, B: int, H: int, W: int):
++        """Flash attention with the decomposed rel-pos bias added in-kernel.
++
++        q/k/v are [B, H*W, heads, D] views of the qkv projection; the output
++        is written token-major so ``proj`` reads it without a permute copy.
++        """
++        heads = self.num_heads
++        rel_h, rel_w = add_decomposed_rel_pos(
++            q.permute(0, 2, 1, 3).reshape(B * heads, H * W, -1),
++            self.rel_pos_h,
++            self.rel_pos_w,
++            (H, W),
++            (H, W),
++        )
++        rel_h = rel_h.reshape(B * heads, H * W, -1)
++        rel_w = rel_w.reshape(B * heads, H * W, -1)
++        if rel_h.stride(-1) != 1:
++            rel_h = rel_h.contiguous()
++        if rel_w.stride(-1) != 1:
++            rel_w = rel_w.contiguous()
++        out = torch.empty(
++            (B, H * W, heads, q.shape[-1]), dtype=q.dtype, device=q.device
++        )
++        sam_relpos_attention(q, k, v, rel_h, rel_w, W, self.scale, out)
++        return self.proj(out.view(B, H, W, -1))
++
+     # A batch-8 1024px bias is 3 GiB; past this cap the query axis is chunked.
+     # 64 MiB keeps the peak allocation low on long multi-page batches.
+-    _REL_POS_BIAS_MAX_BYTES = 64 * 1024 * 1024
++    _REL_POS_BIAS_MAX_BYTES = 1024 * 1024 * 1024
+     # Do not go below this many query rows per chunk; launch overhead dominates.
+     _REL_POS_MIN_Q_CHUNK = 256
+ 
+@@ -548,6 +583,9 @@
+             rel_w_chunk = rel_w[:, :, s:e]
+             if can_use_sam_rel_pos_bias(rel_h_chunk, rel_w_chunk):
+                 return sam_rel_pos_bias(rel_h_chunk, rel_w_chunk)
++            if rel_h_chunk.is_cuda and rel_h_chunk.dtype == torch.bfloat16:
++                # Same values as the broadcast add, without its strided kernel.
++                return relpos_bias(rel_h_chunk, rel_w_chunk)
+             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
+ 
+         if bias_bytes <= self._REL_POS_BIAS_MAX_BYTES:
+@@ -849,11 +887,14 @@
+         x = self.patch_embed(x)
+         if self.pos_embed is not None:
+             x = x + get_abs_pos_sam(self.pos_embed, x.size(1))
++        # The patch embedding is an NHWC view of an NCHW conv output; without
++        # this one copy every block's LayerNorm makes its own contiguous copy.
++        x = x.contiguous()
+ 
+         for blk in self.blocks:
+             x = blk(x)
+ 
+-        x = self.neck(x.permute(0, 3, 1, 2))
++        x = self.neck(x.permute(0, 3, 1, 2).contiguous())
+         x2 = self.net_2(x)
+         x3 = self.net_3(x2.clone())
+ 
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
+@@ -6,6 +6,7 @@
+ from typing import Iterable, List, Optional, Set, Tuple
+ 
+ import torch
++import torch.nn.functional as F
+ from torch import nn
+ from transformers import PretrainedConfig
+ 
+@@ -39,6 +40,7 @@
+     UnlimitedOcrCropTransfer,
+ )
+ from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
++from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import VisionGraphs
+ from sglang.srt.multimodal.modality import Modality
+ from sglang.srt.runtime_context import get_parallel
+ 
+@@ -127,6 +129,10 @@
+         # training starts from; the checkpoint always carries it in head_cls mode.
+         self.head_cls = nn.Parameter(torch.zeros(self.idx_head_dim))
+ 
++        # Set by fuse_projections() once weights are loaded.
++        self.qkv_index_weight: Optional[torch.Tensor] = None
++        self._qkv_index_sizes: Tuple[int, ...] = ()
++
+         self.attn = RadixAttention(
+             self.num_heads,
+             self.head_dim,
+@@ -137,6 +143,32 @@
+             prefix=add_prefix("attn", prefix),
+         )
+ 
++    def fuse_projections(self) -> None:
++        """Pack q/k/v/index_q/index_k weights into one matrix (params become views)."""
++        mods = [
++            self.q_proj,
++            self.k_proj,
++            self.v_proj,
++            self.index_q_proj,
++            self.index_k_proj,
++        ]
++        ws = [m.weight.data for m in mods]
++        if any(
++            type(m.quant_method).__name__ != "UnquantizedLinearMethod"
++            or getattr(m, "bias", None) is not None
++            or w.device.type != "cuda"
++            for m, w in zip(mods, ws)
++        ):
++            return
++        fused = torch.cat(ws, dim=0).contiguous()
++        sizes = tuple(int(w.shape[0]) for w in ws)
++        off = 0
++        for m, n in zip(mods, sizes):
++            m.weight.data = fused[off : off + n]
++            off += n
++        self.qkv_index_weight = fused
++        self._qkv_index_sizes = sizes
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -146,17 +178,25 @@
+         """Project q/k/v and index branches, apply page2d RoPE, then attend."""
+         backend = get_attn_backend()
+         num_tokens = hidden_states.shape[0]
+-        q, _ = self.q_proj(hidden_states)
+-        k, _ = self.k_proj(hidden_states)
+-        v, _ = self.v_proj(hidden_states)
+-        idx_q, _ = self.index_q_proj(hidden_states)
+-        idx_k, _ = self.index_k_proj(hidden_states)
+-        idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
+-            num_tokens, self.idx_head_dim
+-        )
+-        idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
+-            num_tokens, self.idx_head_dim
+-        )
++        if self.qkv_index_weight is not None:
++            # One GEMM for q/k/v and both router projections; each output column
++            # is the same dot product the separate GEMMs compute.
++            qkvi = F.linear(hidden_states, self.qkv_index_weight)
++            q, k, v, idx_q, idx_k = qkvi.split(self._qkv_index_sizes, dim=-1)
++            idx_q = self.index_q_norm(idx_q)
++            idx_k = self.index_k_norm(idx_k)
++        else:
++            q, _ = self.q_proj(hidden_states)
++            k, _ = self.k_proj(hidden_states)
++            v, _ = self.v_proj(hidden_states)
++            idx_q, _ = self.index_q_proj(hidden_states)
++            idx_k, _ = self.index_k_proj(hidden_states)
++            idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
++                num_tokens, self.idx_head_dim
++            )
++            idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
++                num_tokens, self.idx_head_dim
++            )
+ 
+         # page2d: one cos/sin table per branch per step, shared by all layers.
+         # No 1D-rope fallback; a step with no coordinates is the dummy run.
+@@ -350,6 +390,10 @@
+         )
+         # The image encoder; split-document prefetch fills it ahead of prefill.
+         self.early_embeddings = EarlyEmbeddings(encode=self.get_image_feature)
++        # Vision batches replay from CUDA graphs: prefill is launch-bound.
++        self._vision_graphs = VisionGraphs(
++            self._encode_ocr1_features, self._VIT_MAX_BATCH
++        )
+ 
+     def _build_language_model(self, config, quant_config, prefix):
+         # construct the DASH tower directly, without allocating a discarded v1 tower
+@@ -428,7 +472,7 @@
+         for _shape, idxs in groups.items():
+             batch = torch.cat([tiles[i] for i in idxs], dim=0)
+             feat_chunks = [
+-                self._encode_ocr1_features(batch[s : s + self._VIT_MAX_BATCH])
++                self._vision_graphs(batch[s : s + self._VIT_MAX_BATCH])
+                 for s in range(0, batch.shape[0], self._VIT_MAX_BATCH)
+             ]
+             feats = (
+@@ -569,6 +613,8 @@
+             shadowed,
+         )
+         self.post_load_weights()
++        for layer in self.model.model.layers:
++            layer.self_attn.fuse_projections()
+ 
+     def post_load_weights(self):
+         """CPU-AMX repacking for the MoE experts; no-op on GPU."""
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/admission.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/admission.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/admission.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/admission.py
+@@ -1,6 +1,7 @@
+ """prefill admission for retained Unlimited-OCR v2 document windows"""
+ 
+ from sglang.srt.managers.schedule_policy import PrefillAdder
++from sglang.srt.models.unlimited_ocr_v2_support import vision_ahead
+ 
+ 
+ class UocrPrefillAdder(PrefillAdder):
+@@ -9,6 +10,14 @@
+         return tree_cache.uocr_doc_reuse.free_for_admission(waiting_queue)
+ 
+     def should_defer(self, req) -> bool:
++        ahead = vision_ahead.ACTIVE
++        if (
++            ahead is not None
++            and not (self.running_batch.is_empty() and not self.can_run_list)
++            and ahead.pending(req.rid)
++        ):
++            # Its pages are still encoding beside the running decode.
++            return True
+         return self.tree_cache.uocr_doc_reuse.defer_new_document(
+             req=req,
+             adder=self,
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/crop_transfer.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/crop_transfer.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/crop_transfer.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/crop_transfer.py
+@@ -3,6 +3,7 @@
+ import contextlib
+ import logging
+ import weakref
++from collections import OrderedDict
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from typing import Optional
+ 
+@@ -118,6 +119,72 @@
+     return result
+ 
+ 
++# Pinned copies of queued items' page views by item identity, oldest first.
++_PINNED_FEATURES: "OrderedDict[int, tuple]" = OrderedDict()
++_PINNED_FEATURES_MAX = 128
++
++
++def take_pinned_feature(item) -> Optional[torch.Tensor]:
++    """The staged pinned copy of ``item.feature``, or None."""
++    entry = _PINNED_FEATURES.pop(id(item), None)
++    if entry is None or entry[0] is not item:
++        return None
++    try:
++        staged = entry[1].result()
++    except Exception:
++        return None
++    feature = item.feature
++    if (
++        not isinstance(feature, torch.Tensor)
++        or staged.shape != feature.shape
++        or staged.dtype != feature.dtype
++    ):
++        return None
++    return staged
++
++
++def _pin_copy(source: torch.Tensor) -> torch.Tensor:
++    result = torch.empty(source.shape, dtype=source.dtype, pin_memory=True)
++    result.copy_(source)
++    return result
++
++
++def iter_feature_items(requests) -> list:
++    """Items of tokenized requests whose page view is a pageable CPU tensor."""
++    from sglang.srt.managers.io_struct import (
++        BaseBatchReq,
++        TokenizedEmbeddingReqInput,
++        TokenizedGenerateReqInput,
++    )
++    from sglang.srt.managers.req_types import (
++        MultimodalInputs,
++        MultimodalProcessorOutput,
++    )
++
++    items = []
++    for request in requests:
++        values = request.batch if isinstance(request, BaseBatchReq) else (request,)
++        for value in values:
++            if not isinstance(
++                value, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
++            ):
++                continue
++            mm_inputs = value.mm_inputs
++            if not isinstance(mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
++                continue
++            for item in mm_inputs.mm_items:
++                feature = getattr(item, "feature", None)
++                if (
++                    isinstance(feature, torch.Tensor)
++                    and feature.device.type == "cpu"
++                    and feature.layout == torch.strided
++                    and feature.numel() > 0
++                    and not feature.is_pinned()
++                ):
++                    items.append(item)
++    return items
++
++
+ def iter_crop_sources(requests) -> list[torch.Tensor]:
+     """Collect eligible crop tensors from tokenized requests in order."""
+     from sglang.srt.managers.io_struct import (
+@@ -230,6 +297,20 @@
+             sources=iter_crop_sources(requests),
+             dtype=self.model_dtype,
+         )
++        self._pin_features(requests)
++
++    def _pin_features(self, requests) -> None:
++        """Stage each item's page view in pinned memory off the scheduler thread.
++
++        Uploading the pageable view at prefill blocks the scheduler thread for
++        the whole copy; ``_move_items_to_device`` takes the pinned copy instead.
++        """
++        if self.executor is None or self.closed or not is_pin_memory_available():
++            return
++        for item in iter_feature_items(requests):
++            _PINNED_FEATURES[id(item)] = (item, self.executor.submit(_pin_copy, item.feature))
++            while len(_PINNED_FEATURES) > _PINNED_FEATURES_MAX:
++                _PINNED_FEATURES.popitem(last=False)
+ 
+     def prefetch_sources(self, sources, dtype: torch.dtype) -> None:
+         """Submit all eligible crop tensors from an input sequence."""
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/document_prefetch.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/document_prefetch.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/document_prefetch.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/document_prefetch.py
+@@ -32,6 +32,7 @@
+     forced_len,
+     req_state,
+ )
++from sglang.srt.models.unlimited_ocr_v2_support import vision_ahead
+ from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_KEEP
+ 
+ if TYPE_CHECKING:
+@@ -94,10 +95,25 @@
+         self._stream: Optional[torch.cuda.Stream] = None
+ 
+     def __call__(self, items):
++        ahead = vision_ahead.ACTIVE
++        if ahead is not None and torch.cuda.is_available() and not (
++            torch.cuda.is_current_stream_capturing()
++        ):
++            return ahead.encode_sync(items)
+         return self._encode(items)
+ 
+     def has_prefetched(self) -> bool:
+-        return bool(self._by_key)
++        ahead = vision_ahead.ACTIVE
++        return bool(self._by_key) or (ahead is not None and ahead.has_entries())
++
++    def prefetched_item(self, item, token_count: int) -> Optional[torch.Tensor]:
++        """This request's early embedding of ``item`` (by identity), or None."""
++        ahead = vision_ahead.ACTIVE
++        if ahead is not None:
++            emb = ahead.lookup(item, token_count)
++            if emb is not None:
++                return emb
++        return self.prefetched(item.cache_key, token_count) if self._by_key else None
+ 
+     def prefetched(
+         self, item_key: Optional[bytes], token_count: int
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/scheduler_runtime.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/scheduler_runtime.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/scheduler_runtime.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/scheduler_runtime.py
+@@ -5,6 +5,8 @@
+ import logging
+ from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+ 
++import torch
++
+ from sglang.srt.managers.overlap_utils import resolve_forward_inputs
+ from sglang.srt.managers.scheduler_components.request_list import (
+     IndexedReqList,
+@@ -15,6 +17,7 @@
+ from sglang.srt.models.unlimited_ocr_v2_support.async_shm import (
+     create_async_shm_materializer,
+ )
++from sglang.srt.models.unlimited_ocr_v2_support import vision_ahead
+ from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import (
+     DocPrefetch,
+     EarlyEmbeddings,
+@@ -84,6 +87,22 @@
+     ):
+         self._crop_transfer = crop_transfer
+         self.overlap_release = DeferredOverlapRelease() if enable_overlap else None
++        self._ahead = None
++        if (
++            early_embeddings is not None
++            and tp_size == 1
++            and torch.device(device).type == "cuda"
++            and vision_ahead.enabled()
++        ):
++            from sglang.srt.managers.mm_schedule import _move_items_to_device
++
++            self._ahead = vision_ahead.VisionAhead(
++                encode=early_embeddings._encode,
++                move_to_device=lambda items, dev: _move_items_to_device(
++                    items, dev, early_embeddings
++                ),
++                device=device,
++            )
+         self._prefetch = DocPrefetch(
+             early=early_embeddings,
+             device=device,
+@@ -118,6 +137,8 @@
+         """Release reuse and prefetch state of a dropped or aborted request."""
+         self._reuse.on_req_dropped(req)
+         self._prefetch.release_early(req.rid)
++        if self._ahead is not None:
++            self._ahead.release(req.rid)
+ 
+     def free_for_decode(self, batch: ScheduleBatch) -> None:
+         """Evict retained windows before the decode batch would retract."""
+@@ -201,6 +222,12 @@
+     ) -> None:
+         """Splice the overlap pages' text into windows whose prefill just ran."""
+         self._reuse.after_prefill_forward(batch, chunked_req=chunked_req)
++        if self._ahead is not None and batch.forward_mode.is_extend():
++            # The prefill that read the early embeddings is launched; its stream
++            # holds them (record_stream) until it has run.
++            for req in batch.reqs:
++                if req is not chunked_req:
++                    self._ahead.release(req.rid)
+ 
+     # -- Results and accounting --
+ 
+@@ -241,6 +268,14 @@
+             self._reuse.on_retracted(req)
+         if not is_retracted and self._prefetch.park(req):
+             return False
++        mm = req.multimodal_inputs
++        if (
++            self._ahead is not None
++            and not is_retracted
++            and mm is not None
++            and mm.mm_items
++        ):
++            self._ahead.submit(req.rid, mm.mm_items)
+         move(
+             [req],
+             waiting_queue,
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_ahead.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_ahead.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_ahead.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_ahead.py
+@@ -0,0 +1,172 @@
++"""Encode a request's pages on a side stream while the running batch decodes.
++
++Decode is bound by expert-weight bandwidth and the vision tower by math, so
++the two overlap well on one GPU. Every queued request has its images encoded
++by one worker thread on a low-priority stream as soon as it arrives;
++admission holds the request until that encode has finished on the GPU, so its
++prefill step runs the language model alone.
++
++Embeddings belong to the request whose items were encoded: entries are keyed
++by item identity and dropped once the request's prefill has been launched.
++The encode is the same per-request vision pass a single-request prefill runs.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++import threading
++from concurrent.futures import Future, ThreadPoolExecutor
++from typing import Callable, Dict, List, Optional, Tuple
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++ACTIVE: Optional["VisionAhead"] = None
++
++
++def enabled() -> bool:
++    return os.environ.get("SGLANG_UOCR_VISION_AHEAD", "0") == "1"
++
++
++class _Entry:
++    __slots__ = ("item", "emb", "event")
++
++    def __init__(self, item, emb, event):
++        self.item = item
++        self.emb = emb
++        self.event = event
++
++
++class VisionAhead:
++    """Per-request early vision encodes on a side stream, run by one thread."""
++
++    def __init__(
++        self,
++        *,
++        encode: Callable[[list], object],
++        move_to_device: Callable[[list, torch.device], None],
++        device: torch.device,
++    ):
++        global ACTIVE
++        self._encode = encode
++        self._move = move_to_device
++        self._device = torch.device(device)
++        # Lowest priority: decode kernels are dispatched ahead of vision blocks.
++        _, lowest = torch.cuda.Stream.priority_range()
++        self._stream = torch.cuda.Stream(device=self._device, priority=lowest)
++        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uocr-vision-ahead")
++        self._lock = threading.Lock()
++        self._by_item: Dict[int, _Entry] = {}
++        self._futures: Dict[str, Future] = {}
++        self._items_of: Dict[str, List[int]] = {}
++        ACTIVE = self
++
++    # -- scheduler thread ------------------------------------------------
++
++    def submit(self, rid: str, items: list) -> None:
++        items = [
++            it
++            for it in items
++            if isinstance(getattr(it, "feature", None), torch.Tensor) and it.offsets
++        ]
++        if not items or rid in self._futures:
++            return
++        self._futures[rid] = self._pool.submit(self._run, rid, items)
++
++    def pending(self, rid: str) -> bool:
++        """True while the request's encode is still being launched or running."""
++        fut = self._futures.get(rid)
++        if fut is None:
++            return False
++        if not fut.done():
++            return True
++        with self._lock:
++            keys = self._items_of.get(rid, ())
++            entries = [self._by_item.get(k) for k in keys]
++        return any(e is not None and not e.event.query() for e in entries)
++
++    def lookup(self, item, token_count: int) -> Optional[torch.Tensor]:
++        """The request-owned embedding of ``item``; the caller's stream waits for it."""
++        if not self._futures:
++            return None
++        key = id(item)
++        with self._lock:
++            entry = self._by_item.get(key)
++        if entry is None:
++            # Launch may still be in flight; wait for the owning request's job.
++            for rid, fut in list(self._futures.items()):
++                if not fut.done():
++                    fut.result()
++            with self._lock:
++                entry = self._by_item.get(key)
++        if entry is None or entry.item is not item or entry.emb.shape[0] != token_count:
++            return None
++        cur = torch.cuda.current_stream(self._device)
++        cur.wait_event(entry.event)
++        entry.emb.record_stream(cur)
++        return entry.emb
++
++    def has_entries(self) -> bool:
++        return bool(self._futures)
++
++    def release(self, rid: str) -> None:
++        fut = self._futures.pop(rid, None)
++        if fut is None:
++            return
++        if not fut.done():
++            fut.result()
++        with self._lock:
++            for k in self._items_of.pop(rid, ()):
++                self._by_item.pop(k, None)
++
++    def encode_sync(self, items: list):
++        """Encode ``items`` on the vision thread; the caller's stream waits.
++
++        All vision work runs on that one thread, so the encoder's graphs and
++        crop staging are never driven from two threads at once.
++        """
++        embs, event = self._pool.submit(self._encode_on_stream, items).result()
++        cur = torch.cuda.current_stream(self._device)
++        cur.wait_event(event)
++        for e in embs if isinstance(embs, (list, tuple)) else (embs,):
++            e.record_stream(cur)
++        return embs
++
++    # -- worker thread ---------------------------------------------------
++
++    def _encode_on_stream(self, items: list):
++        with torch.cuda.device(self._device), torch.cuda.stream(
++            self._stream
++        ), torch.no_grad():
++            embs = self._encode(items)
++            event = torch.cuda.Event()
++            event.record(self._stream)
++        return embs, event
++
++    def _run(self, rid: str, items: list) -> None:
++        try:
++            with torch.cuda.device(self._device), torch.cuda.stream(
++                self._stream
++            ), torch.no_grad():
++                self._move(items, self._device)
++                embs = self._encode(items)
++                if isinstance(embs, list):
++                    embs = [e.reshape(-1, e.shape[-1]) for e in embs]
++                else:
++                    embs = embs.reshape(-1, embs.shape[-1])
++                    embs = torch.split(
++                        embs,
++                        [sum(e - s + 1 for s, e in it.offsets) for it in items],
++                    )
++                event = torch.cuda.Event()
++                event.record(self._stream)
++            with self._lock:
++                keys = []
++                for it, emb in zip(items, embs):
++                    self._by_item[id(it)] = _Entry(it, emb, event)
++                    keys.append(id(it))
++                self._items_of[rid] = keys
++        except Exception:
++            logger.exception("[Unlimited-OCR v2] early vision encode failed for %s", rid)
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_graph.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_graph.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_graph.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2_support/vision_graph.py
+@@ -0,0 +1,92 @@
++"""Replay the SAM + CLIP + projector encoder from CUDA graphs.
++
++Prefill is bound by the scheduler thread launching the vision encoder's
++kernels one by one; a graph per (batch, crop geometry) replays the same
++kernels with one launch. Graphs are captured on first use of a geometry and
++share one memory pool: replays are serialized on the forward stream and the
++output is copied out before the next replay.
++"""
++
++from __future__ import annotations
++
++import logging
++import os
++from typing import Callable, Dict, Optional, Tuple
++
++import torch
++
++logger = logging.getLogger(__name__)
++
++# Geometries worth a graph: the 1024px global view and the 640px gundam crop.
++_GRAPH_SIZES = {(1024, 1024), (640, 640)}
++_MAX_GRAPHS = 32
++
++
++class VisionGraphs:
++    """Per-geometry CUDA graphs around an image-batch encoder."""
++
++    def __init__(self, encode: Callable[[torch.Tensor], torch.Tensor], max_batch: int):
++        self._encode = encode
++        self._max_batch = max_batch
++        self._graphs: Dict[Tuple, Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
++        self._failed: set = set()
++        self._pool = None
++        self._enabled = os.environ.get("SGLANG_UOCR_VISION_GRAPHS", "1") != "0"
++
++    def _eligible(self, images: torch.Tensor) -> bool:
++        return (
++            self._enabled
++            and images.is_cuda
++            and images.dim() == 4
++            and 0 < images.shape[0] <= self._max_batch
++            and tuple(images.shape[-2:]) in _GRAPH_SIZES
++            and not torch.cuda.is_current_stream_capturing()
++        )
++
++    def __call__(self, images: torch.Tensor) -> torch.Tensor:
++        if not self._eligible(images):
++            return self._encode(images)
++        key = (tuple(images.shape), images.dtype, images.device)
++        entry = self._graphs.get(key)
++        if entry is None:
++            if key in self._failed or len(self._graphs) >= _MAX_GRAPHS:
++                return self._encode(images)
++            entry = self._capture(key, images)
++            if entry is None:
++                return self._encode(images)
++        graph, static_in, static_out = entry
++        static_in.copy_(images)
++        graph.replay()
++        # The pool is shared by every geometry: copy out before the next replay.
++        return static_out.clone()
++
++    def _capture(self, key, images: torch.Tensor) -> Optional[Tuple]:
++        try:
++            static_in = images.clone()
++            cur = torch.cuda.current_stream()
++            side = torch.cuda.Stream(device=images.device)
++            side.wait_stream(cur)
++            with torch.cuda.stream(side), torch.no_grad():
++                # Lazy initialization (autotuning, JIT compiles) stays out of capture.
++                self._encode(static_in)
++            cur.wait_stream(side)
++            graph = torch.cuda.CUDAGraph()
++            with torch.no_grad(), torch.cuda.graph(
++                graph, pool=self._pool, capture_error_mode="thread_local"
++            ):
++                static_out = self._encode(static_in)
++            if self._pool is None:
++                self._pool = graph.pool()
++            entry = (graph, static_in, static_out)
++            self._graphs[key] = entry
++            logger.info(
++                "[Unlimited-OCR v2] captured vision graph for %s", tuple(images.shape)
++            )
++            return entry
++        except Exception:
++            logger.exception(
++                "[Unlimited-OCR v2] vision graph capture failed for %s; eager",
++                tuple(images.shape),
++            )
++            self._failed.add(key)
++            return None

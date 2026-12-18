@@ -1,0 +1,2358 @@
+diff -ruN a/candidate.yaml b/candidate.yaml
+--- a/candidate.yaml
++++ b/candidate.yaml
+@@ -1 +1,3 @@
+-{}
++cuda_graph_max_bs_decode: 32
++prefill_decode_interval: 16
++prefill_max_requests: 2
+diff -ruN a/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.cuh b/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.cuh
+--- a/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.cuh
++++ b/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.cuh
+@@ -0,0 +1,30 @@
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.cuh>
++#include "sam_rel_attention.h"
++
++template <int Width>
++void sam_attention_cuda(tvm::ffi::TensorView out, tvm::ffi::TensorView q,
++ tvm::ffi::TensorView k, tvm::ffi::TensorView v,
++ tvm::ffi::TensorView rh, tvm::ffi::TensorView rw) {
++ using AK=SamRelAttention::AttentionKernel<cutlass::bfloat16_t,cutlass::arch::Sm80,true,64,64,64,true,true,Width>;
++ typename AK::Params p;
++ p.query_ptr=static_cast<const cutlass::bfloat16_t*>(q.data_ptr());
++ p.key_ptr=static_cast<const cutlass::bfloat16_t*>(k.data_ptr());
++ p.value_ptr=static_cast<const cutlass::bfloat16_t*>(v.data_ptr());
++ p.output_ptr=static_cast<cutlass::bfloat16_t*>(out.data_ptr());
++ p.attn_bias_ptr=static_cast<const cutlass::bfloat16_t*>(rh.data_ptr());
++ p.attn_bias_w_ptr=static_cast<const cutlass::bfloat16_t*>(rw.data_ptr());
++ p.bias_width=rw.size(4);
++ p.num_batches=q.size(0);p.num_heads=q.size(1);p.num_queries=q.size(2);
++ p.num_keys=k.size(2);p.num_keys_absolute=k.size(2);p.head_dim=64;p.head_dim_value=64;
++ p.scale=0.125f;
++ p.q_strideB=q.stride(0);p.q_strideH=q.stride(1);p.q_strideM=q.stride(2);
++ p.k_strideB=k.stride(0);p.k_strideH=k.stride(1);p.k_strideM=k.stride(2);
++ p.v_strideB=v.stride(0);p.v_strideH=v.stride(1);p.v_strideM=v.stride(2);
++ p.bias_strideB=rh.stride(0);p.bias_strideH=rh.stride(1);p.bias_strideM=rh.stride(2);
++ p.o_strideM=p.num_heads*64;
++ const auto kernel=SamRelAttention::attention_kernel_batched_impl<AK>;
++ constexpr int smem=sizeof(typename AK::SharedStorage);
++ if(smem>0xc000) cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,smem);
++ sglang::host::LaunchKernel(p.getBlocksGrid(),p.getThreadsGrid(),q.device(),smem)(kernel,p);
++}
+diff -ruN a/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.h b/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.h
+--- a/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.h
++++ b/sglang/python/sglang/kernels/jit/csrc/attention/sam_rel_attention.h
+@@ -0,0 +1,1367 @@
++#if !defined(TORCH_STABLE_ONLY) && !defined(TORCH_TARGET_VERSION)
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ * All rights reserved.
++ *
++ * This source code is licensed under the BSD-style license found in the
++ * LICENSE file in the root directory of this source tree.
++ */
++#pragma once
++// Adapted from PyTorch's memory-efficient attention forward kernel.
++// The only attention change is loading a rounded decomposed SAM bias directly
++// into each score fragment. Matrix products and softmax retain stock ordering.
++
++#include <ATen/cuda/PhiloxUtils.cuh>
++#include <c10/util/Exception.h>
++
++#include <curand_kernel.h>
++#include <cmath>
++#include <vector>
++
++#include <cutlass/bfloat16.h>
++#include <cutlass/fast_math.h>
++#include <cutlass/gemm/gemm.h>
++#include <cutlass/layout/matrix.h>
++#include <cutlass/layout/vector.h>
++#include <cutlass/matrix.h>
++#include <cutlass/numeric_types.h>
++#include <cutlass/tensor_ref.h>
++
++#include <cutlass/epilogue/threadblock/default_epilogue_simt.h>
++#include <cutlass/epilogue/threadblock/default_epilogue_tensor_op.h>
++#include <cutlass/epilogue/threadblock/default_epilogue_volta_tensor_op.h>
++
++#include <cutlass/gemm/device/default_gemm_configuration.h>
++#include <cutlass/gemm/kernel/default_gemm.h>
++#include <cutlass/gemm/threadblock/default_mma.h>
++#include <cutlass/gemm/threadblock/default_mma_core_simt.h>
++#include <cutlass/gemm/threadblock/default_mma_core_sm70.h>
++#include <cutlass/gemm/threadblock/default_mma_core_sm75.h>
++#include <cutlass/gemm/threadblock/default_mma_core_sm80.h>
++#include <cutlass/gemm/threadblock/threadblock_swizzle.h>
++#include <cutlass/matrix_shape.h>
++#include <cutlass/platform/platform.h>
++#include <cutlass/transform/threadblock/predicated_tile_iterator.h>
++
++#include <ATen/native/transformers/cuda/mem_eff_attention/debug_utils.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/epilogue/epilogue_pipelined.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/epilogue/epilogue_rescale_output.h>
++
++#include <ATen/native/transformers/cuda/mem_eff_attention/gemm/custom_mma.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/gemm/find_default_mma.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/gemm/mma_from_smem.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h>
++#include <ATen/native/transformers/cuda/mem_eff_attention/transform/tile_smem_loader.h>
++
++#include <cinttypes>
++
++using namespace gemm_kernel_utils;
++
++namespace SamRelAttention {
++namespace {
++template <typename scalar_t, typename Arch>
++constexpr int getWarpsPerSmFw() {
++  return (
++      Arch::kMinComputeCapability >= 80 &&
++              !cutlass::platform::is_same<scalar_t, float>::value
++          ? 16
++          : 12);
++}
++static CUTLASS_DEVICE float atomicMaxFloat(float* addr, float value) {
++  // source: https://stackoverflow.com/a/51549250
++  return !signbit(value)
++             ? __int_as_float(atomicMax((int *)addr, __float_as_int(value)))
++             : __uint_as_float(
++                   atomicMin((unsigned int *)addr, __float_as_uint(value)));
++}
++} // namespace
++
++template <
++    // The datatype of Q/K/V
++    typename scalar_t_,
++    // Architecture we are targeting (eg `cutlass::arch::Sm80`)
++    typename ArchTag,
++    // If Q/K/V are correctly aligned in memory and we can run a fast kernel
++    bool isAligned_,
++    int kQueriesPerBlock_,
++    int kKeysPerBlock_,
++    // upperbound on `max(value.shape[-1], query.shape[-1])`
++    int kMaxK_ = (int)cutlass::platform::numeric_limits<uint32_t>::max(),
++    // This is quite slower on V100 for some reason
++    // Set to false if you know at compile-time you will never need dropout
++    bool kSupportsDropout_ = true,
++    bool kSupportsBias_ = true, int kBiasWidth_ = 64>
++struct AttentionKernel {
++  enum CustomMaskType {
++    NoCustomMask = 0,
++    CausalFromTopLeft = 1,
++    CausalFromBottomRight = 2,
++    NumCustomMaskTypes,
++  };
++
++  using scalar_t = scalar_t_;
++  using accum_t = float;
++  using lse_scalar_t = float;
++  using output_t = scalar_t;
++  // Accumulator between 2 iterations
++  // Using `accum_t` improves perf on f16 at the cost of
++  // numerical errors
++  using output_accum_t = accum_t;
++  static constexpr bool kSupportsDropout = kSupportsDropout_;
++  static constexpr bool kSupportsBias = kSupportsBias_;
++  static constexpr int kKeysPerBlock = kKeysPerBlock_;
++  static constexpr int kQueriesPerBlock = kQueriesPerBlock_;
++  static constexpr int kMaxK = kMaxK_;
++  static constexpr bool kIsAligned = isAligned_;
++  static constexpr bool kSingleValueIteration = kMaxK <= kKeysPerBlock;
++  static constexpr int32_t kAlignLSE = 32; // block size of backward
++  static constexpr bool kIsHalf = cutlass::sizeof_bits<scalar_t>::value == 16;
++  static constexpr bool kPreloadV =
++      ArchTag::kMinComputeCapability >= 80 && kIsHalf;
++  static constexpr bool kKeepOutputInRF = kSingleValueIteration;
++  static constexpr bool kNeedsOutputAccumulatorBuffer = !kKeepOutputInRF &&
++      !cutlass::platform::is_same<output_accum_t, output_t>::value;
++
++  static_assert(kQueriesPerBlock % 32 == 0, "");
++  static_assert(kKeysPerBlock % 32 == 0, "");
++  static constexpr int kNumWarpsPerBlock =
++      kQueriesPerBlock * kKeysPerBlock / (32 * 32);
++  static constexpr int kWarpSize = 32;
++
++  // Launch bounds
++  static constexpr int kNumThreads = kWarpSize * kNumWarpsPerBlock;
++  static constexpr int kMinBlocksPerSm =
++      getWarpsPerSmFw<scalar_t, ArchTag>() / kNumWarpsPerBlock;
++
++  struct Params {
++    // Input tensors
++    const scalar_t* query_ptr = nullptr; // [num_queries, num_query_heads, head_dim]
++    const scalar_t* key_ptr = nullptr; // [num_keys, num_kv_heads, head_dim]
++    const scalar_t* value_ptr = nullptr; // [num_keys, num_kv_heads, head_dim_value]
++    const scalar_t* attn_bias_w_ptr = nullptr;
++    int32_t bias_width = 0;
++    const scalar_t* attn_bias_ptr = nullptr; // [num_heads, num_queries, num_keys]
++    const int32_t* seqstart_q_ptr = nullptr;
++    const int32_t* seqstart_k_ptr = nullptr;
++
++    const int32_t* seqlen_k_ptr = nullptr;
++    uint32_t causal_diagonal_offset = 0;
++
++    // Output tensors
++    output_t* output_ptr = nullptr; // [num_queries, num_heads, head_dim_value]
++    // [num_queries, num_heads, head_dim_value]
++    output_accum_t* output_accum_ptr = nullptr;
++    // [num_heads, num_queries] - can be null
++    lse_scalar_t* logsumexp_ptr = nullptr;
++
++    // Sliding window. ignored if == 0
++    int32_t window_size = 0;
++
++    // Scale
++    accum_t scale = 0.0;
++
++    // Dimensions/strides
++    int32_t head_dim = 0;
++    int32_t head_dim_value = 0;
++    int32_t num_queries = 0;
++    int32_t num_keys = 0;
++    int32_t num_keys_absolute = 0;
++
++    uint8_t custom_mask_type = NoCustomMask;
++
++    int32_t q_strideM = 0;
++    int32_t k_strideM = 0;
++    int32_t v_strideM = 0;
++    int32_t bias_strideM = 0;
++
++    int32_t o_strideM = 0;
++
++    // Everything below is only used in `advance_to_block`
++    // and shouldn't use registers
++    int32_t q_strideH = 0;
++    int32_t k_strideH = 0;
++    int32_t v_strideH = 0;
++    int64_t bias_strideH = 0;
++
++    int64_t q_strideB = 0;
++    int64_t k_strideB = 0;
++    int64_t v_strideB = 0;
++    int64_t bias_strideB = 0;
++
++    int32_t num_batches = 0;
++    int32_t num_heads = 0;
++    int32_t q_heads_per_kv = 1;
++
++    // dropout
++    bool use_dropout = false;
++    unsigned long long dropout_batch_head_rng_offset = 0;
++    float dropout_prob = 0.0f;
++    at::PhiloxCudaState rng_engine_inputs = at::PhiloxCudaState(0, 0);
++    int64_t* extragraph_offset = nullptr;
++    int64_t* seed = nullptr;
++
++    // Moves pointers to what we should process
++    // Returns "false" if there is no work to do
++    CUTLASS_DEVICE bool advance_to_block() {
++      auto batch_id = blockIdx.z;
++      auto head_id = blockIdx.y;
++      auto kv_head_id = head_id / q_heads_per_kv;
++      auto query_start = blockIdx.x * kQueriesPerBlock;
++
++      auto lse_dim = ceil_div((int32_t)num_queries, kAlignLSE) * kAlignLSE;
++
++      if (kSupportsDropout) {
++        // See NOTE [Mem-efficient attention dropout RNG offset]
++        dropout_batch_head_rng_offset = gemm_kernel_utils::dropout_rng_offset(
++            batch_id, head_id, num_heads, num_queries, num_keys);
++      }
++
++      int64_t q_start = 0, k_start = 0;
++      // Advance to current batch - in case of different sequence lengths
++      if (seqstart_q_ptr != nullptr) {
++        assert(seqstart_k_ptr != nullptr);
++        seqstart_q_ptr += batch_id;
++
++        q_start = seqstart_q_ptr[0];
++        int64_t q_next_start = seqstart_q_ptr[1];
++        int64_t k_end;
++        seqstart_k_ptr += batch_id;
++
++        if (seqlen_k_ptr) {
++          k_start = seqstart_k_ptr[0];
++          k_end = k_start + seqlen_k_ptr[batch_id];
++        } else {
++          k_start = seqstart_k_ptr[0];
++          k_end = seqstart_k_ptr[1];
++        }
++
++        num_queries = q_next_start - q_start;
++        num_keys = k_end - k_start;
++
++        if (query_start >= num_queries) {
++          return false;
++        }
++      } else {
++        query_ptr += batch_id * q_strideB;
++        key_ptr += batch_id * k_strideB;
++        value_ptr += batch_id * v_strideB;
++        output_ptr += int64_t(batch_id) * num_queries * o_strideM;
++        if (output_accum_ptr != nullptr) {
++          output_accum_ptr +=
++              int64_t(batch_id) * num_queries * head_dim_value * num_heads;
++        }
++        q_start = 0;
++        k_start = 0;
++      }
++
++      // Advance to the current batch / head / query_start
++      query_ptr += (q_start + query_start) * q_strideM + head_id * q_strideH;
++      key_ptr += k_start * k_strideM + kv_head_id * k_strideH;
++
++      value_ptr += k_start * v_strideM + kv_head_id * v_strideH;
++      output_ptr +=
++          int64_t(q_start + query_start) * o_strideM + head_id * head_dim_value;
++
++      if (kSupportsBias && attn_bias_ptr != nullptr) {
++        // Anchor the query row before the single-query tail remaps bias_strideM.
++        attn_bias_ptr += (batch_id * bias_strideB) +
++            (head_id * bias_strideH) +
++            (int64_t(query_start) * bias_strideM);
++        attn_bias_w_ptr += (batch_id * bias_strideB) +
++            (head_id * bias_strideH) +
++            (int64_t(query_start) * bias_strideM);
++      }
++      if (output_accum_ptr != nullptr) {
++        output_accum_ptr +=
++            int64_t(q_start + query_start) * head_dim_value * num_heads +
++            head_id * head_dim_value;
++      } else {
++        // Accumulate directly in the destination buffer (eg for f32)
++        output_accum_ptr = (accum_t*)output_ptr;
++      }
++
++      if (logsumexp_ptr != nullptr) {
++        // lse[batch_id, head_id, query_start]
++        logsumexp_ptr += (int64_t(batch_id) * num_heads + head_id) * lse_dim +
++            query_start;
++      }
++
++      // Custom masking
++      if (custom_mask_type == CausalFromBottomRight) {
++        causal_diagonal_offset = num_keys - num_queries;
++      }
++      // We use num_keys_absolute to index into the rng_state
++      // We need this index to match between forward and backwards
++      num_keys_absolute = num_keys;
++      if (custom_mask_type == CausalFromTopLeft ||
++          custom_mask_type == CausalFromBottomRight) {
++        // Exact rather than block-granular: the remap below drops causal
++        // masking, so slack keys here would be attended unmasked.
++        int32_t rows_this_block = cutlass::fast_min(
++            int32_t(kQueriesPerBlock), num_queries - int32_t(query_start));
++        num_keys = cutlass::fast_min(
++            int32_t(query_start + causal_diagonal_offset + rows_this_block),
++            num_keys);
++      }
++
++      num_queries -= query_start;
++      num_batches = 0; // no longer used after
++
++      // If num_queries == 1, and there is only one key head we're wasting
++      // 15/16th of tensor core compute In that case :
++      //  - we only launch kernels for head_id % kQueriesPerBlock == 0
++      //  - we iterate over heads instead of queries (strideM = strideH)
++      // Excluded under dropout: rows become heads here, but the per-row RNG
++      // offset still indexes them as queries.
++      if (num_queries == 1 && k_strideH == 0 && v_strideH == 0 &&
++          logsumexp_ptr == nullptr && window_size == 0 &&
++          !(kSupportsDropout && use_dropout)) {
++        if (head_id % kQueriesPerBlock != 0) {
++          return false;
++        }
++        q_strideM = q_strideH;
++        bias_strideM = bias_strideH;
++        // Pointers are anchored at head_id, so only later heads are rows.
++        num_queries = num_heads - int32_t(head_id);
++        num_heads = 1; // unused but here for intent
++        // remove causal since n_query = 1
++        // otherwise, offset would change with head !
++        custom_mask_type = NoCustomMask;
++        o_strideM = head_dim_value;
++      }
++
++      // Make sure the compiler knows these variables are the same on all
++      // the threads of the warp.
++      // Only worth doing if they could have been modified above.
++      query_ptr = warp_uniform(query_ptr);
++      key_ptr = warp_uniform(key_ptr);
++      value_ptr = warp_uniform(value_ptr);
++      if (kSupportsBias) {
++        attn_bias_ptr = warp_uniform(attn_bias_ptr);
++      }
++      output_ptr = warp_uniform(output_ptr);
++      output_accum_ptr = warp_uniform(output_accum_ptr);
++      logsumexp_ptr = warp_uniform(logsumexp_ptr);
++      num_queries = warp_uniform(num_queries);
++      num_keys = warp_uniform(num_keys);
++      num_heads = warp_uniform(num_heads);
++      o_strideM = warp_uniform(o_strideM);
++      custom_mask_type = warp_uniform(custom_mask_type);
++      return true;
++    }
++
++    __host__ dim3 getBlocksGrid() const {
++      return dim3(
++          ceil_div(num_queries, (int32_t)kQueriesPerBlock),
++          num_heads,
++          num_batches);
++    }
++
++    __host__ dim3 getThreadsGrid() const {
++      return dim3(kWarpSize, kNumWarpsPerBlock, 1);
++    }
++  };
++
++  struct MM0 {
++    /*
++      In this first matmul, we compute a block of `Q @ K.T`.
++      While the calculation result is still hot in registers, we update
++      `mi`, `m_prime`, `s_prime` in shared-memory, and then store this value
++      into a shared-memory ("AccumulatorSharedStorage") that is used later as
++      operand A for the second matmul (see MM1)
++    */
++    using GemmType = DefaultGemmType<ArchTag, scalar_t>;
++
++    using OpClass = typename GemmType::OpClass;
++    using DefaultConfig =
++        typename cutlass::gemm::device::DefaultGemmConfiguration<
++            OpClass,
++            ArchTag,
++            scalar_t,
++            scalar_t,
++            scalar_t, // ElementC
++            accum_t // ElementAccumulator
++            >;
++    static constexpr int kAlignmentA =
++        kIsAligned ? DefaultConfig::kAlignmentA : GemmType::kMinimumAlignment;
++    static constexpr int kAlignmentB =
++        kIsAligned ? DefaultConfig::kAlignmentB : GemmType::kMinimumAlignment;
++    using ThreadblockShape = cutlass::gemm::
++        GemmShape<kQueriesPerBlock, kKeysPerBlock, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++    using DefaultMma = typename cutlass::gemm::threadblock::FindDefaultMma<
++        scalar_t, // ElementA,
++        cutlass::layout::RowMajor, // LayoutA,
++        kAlignmentA,
++        scalar_t, // ElementB,
++        cutlass::layout::ColumnMajor, // LayoutB,
++        kAlignmentB,
++        accum_t,
++        cutlass::layout::RowMajor, // LayoutC,
++        OpClass,
++        ArchTag, // ArchTag
++        ThreadblockShape, // ThreadblockShape
++        WarpShape, // WarpShape
++        typename GemmType::InstructionShape, // InstructionShape
++        ArchTag::kMinComputeCapability >= 80 && kIsHalf
++            ? 4
++            : DefaultConfig::kStages,
++        typename GemmType::Operator // Operator
++        >::DefaultMma;
++    using MmaCore = typename DefaultMma::MmaCore;
++    using IteratorA = typename DefaultMma::IteratorA;
++    using IteratorB = typename DefaultMma::IteratorB;
++    using DefaultThreadblockMma = typename DefaultMma::ThreadblockMma;
++    using Mma = typename cutlass::platform::conditional<
++        kSingleValueIteration,
++        typename MakeCustomMma<DefaultThreadblockMma, kMaxK>::Mma,
++        DefaultThreadblockMma>::type;
++    using AccumLambdaIterator = typename DefaultMmaAccumLambdaIterator<
++        typename Mma::Operator::IteratorC,
++        accum_t,
++        kWarpSize>::Iterator;
++    static_assert(
++        MmaCore::WarpCount::kM * MmaCore::WarpCount::kN *
++                MmaCore::WarpCount::kK ==
++            kNumWarpsPerBlock,
++        "");
++
++    // used for efficient load of bias tile Bij from global to shared memory
++    using BiasLoader = TileSmemLoader<
++        scalar_t,
++        cutlass::MatrixShape<kQueriesPerBlock, kKeysPerBlock>,
++        MmaCore::kThreads,
++        // input restriction: kv_len has to be a multiple of this value
++        128 / cutlass::sizeof_bits<scalar_t>::value>;
++
++    // Epilogue to store to shared-memory in a format that we can use later for
++    // the second matmul
++    using B2bGemm = typename cutlass::gemm::threadblock::B2bGemm<
++        typename Mma::Operator::IteratorC,
++        typename Mma::Operator,
++        scalar_t,
++        WarpShape,
++        ThreadblockShape>;
++    using AccumulatorSharedStorage = typename B2bGemm::AccumulatorSharedStorage;
++  };
++
++  struct MM1 {
++    /**
++      Second matmul: perform `attn @ V` where `attn` is the attention (not
++      normalized) and stored in shared memory
++    */
++    using GemmType = DefaultGemmType<ArchTag, scalar_t>;
++
++    using OpClass = typename GemmType::OpClass;
++    using DefaultConfig =
++        typename cutlass::gemm::device::DefaultGemmConfiguration<
++            OpClass,
++            ArchTag,
++            scalar_t,
++            scalar_t,
++            output_accum_t, // ElementC
++            accum_t // ElementAccumulator
++            >;
++    static constexpr int kAlignmentA = DefaultConfig::kAlignmentA; // from smem
++    static constexpr int kAlignmentB =
++        kIsAligned ? DefaultConfig::kAlignmentB : GemmType::kMinimumAlignment;
++    using ThreadblockShape = cutlass::gemm::
++        GemmShape<kQueriesPerBlock, kKeysPerBlock, GemmType::ThreadK>;
++    using WarpShape = cutlass::gemm::GemmShape<32, 32, GemmType::WarpK>;
++    using InstructionShape = typename GemmType::InstructionShape;
++
++    using LayoutB = cutlass::layout::RowMajor;
++    using DefaultGemm = cutlass::gemm::kernel::DefaultGemm<
++        scalar_t, // ElementA,
++        cutlass::layout::RowMajor, // LayoutA,
++        kAlignmentA,
++        scalar_t, // ElementB,
++        LayoutB, // LayoutB,
++        kAlignmentB,
++        output_accum_t,
++        cutlass::layout::RowMajor, // LayoutC,
++        accum_t,
++        OpClass,
++        ArchTag,
++        ThreadblockShape,
++        WarpShape,
++        typename GemmType::InstructionShape,
++        typename DefaultConfig::EpilogueOutputOp,
++        void, // ThreadblockSwizzle - not used
++        ArchTag::kMinComputeCapability >= 80 && kIsHalf
++            ? 4
++            : DefaultConfig::kStages,
++        false, // SplitKSerial
++        typename GemmType::Operator>;
++
++    using WarpIteratorA = typename cutlass::gemm::threadblock::
++        DefaultWarpIteratorAFromSharedMemory<
++            typename DefaultGemm::Mma::Policy::Operator::Shape, // WarpShape
++            typename DefaultGemm::Mma::Policy::Operator::InstructionShape,
++            typename DefaultGemm::Mma::Policy::Operator::IteratorA,
++            typename DefaultGemm::Mma::Policy>::WarpIterator;
++    using DefaultMmaFromSmem =
++        typename cutlass::gemm::threadblock::DefaultMmaFromSharedMemory<
++            typename DefaultGemm::Mma,
++            MM0::AccumulatorSharedStorage::Shape::kN, // kMaxK
++            WarpIteratorA,
++            false>; // kScaleOperandA
++    using Mma = typename DefaultMmaFromSmem::Mma;
++    using IteratorB = typename Mma::IteratorB;
++    using WarpCount = typename Mma::WarpCount;
++    static_assert(
++        WarpCount::kM * WarpCount::kN * WarpCount::kK == kNumWarpsPerBlock,
++        "");
++
++    using DefaultEpilogue = typename DefaultGemm::Epilogue;
++    using OutputTileIterator =
++        typename cutlass::epilogue::threadblock::PredicatedTileIterator<
++            typename DefaultEpilogue::OutputTileIterator::ThreadMap,
++            output_t>;
++    using OutputTileIteratorAccum =
++        typename cutlass::epilogue::threadblock::PredicatedTileIterator<
++            typename DefaultEpilogue::OutputTileIterator::ThreadMap,
++            output_accum_t>;
++  };
++
++  static constexpr int64_t kAlignmentQ = MM0::kAlignmentA;
++  static constexpr int64_t kAlignmentK = MM0::kAlignmentB;
++  static constexpr int64_t kAlignmentV = 1;
++
++  // Shared storage - depends on kernel params
++  struct ScalingCoefs {
++    cutlass::Array<accum_t, kQueriesPerBlock> m_prime;
++    cutlass::Array<accum_t, kQueriesPerBlock> s_prime;
++    cutlass::Array<accum_t, kQueriesPerBlock> mi;
++    cutlass::Array<accum_t, kQueriesPerBlock> out_rescale;
++    cutlass::Array<accum_t, kQueriesPerBlock * MM0::MmaCore::WarpCount::kN>
++        addition_storage;
++  };
++
++  struct SharedStorageEpilogueAtEnd : ScalingCoefs {
++    struct SharedStorageAfterMM0 {
++      // Everything here might be overwritten during MM0
++      union {
++        typename MM0::BiasLoader::SmemTile bias;
++        typename MM0::AccumulatorSharedStorage si;
++      };
++      typename MM1::Mma::SharedStorage mm1;
++    };
++
++    union {
++      typename MM0::Mma::SharedStorage mm0;
++      SharedStorageAfterMM0 after_mm0;
++      typename MM1::DefaultEpilogue::SharedStorage epilogue;
++    };
++
++    CUTLASS_DEVICE typename MM1::DefaultEpilogue::SharedStorage&
++    epilogue_shared_storage() {
++      return epilogue;
++    }
++  };
++
++  struct SharedStorageEpilogueInLoop : ScalingCoefs {
++    struct SharedStorageAfterMM0 {
++      // Everything here might be overwritten during MM0
++      union {
++        typename MM0::BiasLoader::SmemTile bias;
++        typename MM0::AccumulatorSharedStorage si;
++      };
++      typename MM1::Mma::SharedStorage mm1;
++      typename MM1::DefaultEpilogue::SharedStorage epilogue;
++    };
++
++    union {
++      typename MM0::Mma::SharedStorage mm0;
++      SharedStorageAfterMM0 after_mm0;
++    };
++
++    CUTLASS_DEVICE typename MM1::DefaultEpilogue::SharedStorage&
++    epilogue_shared_storage() {
++      return after_mm0.epilogue;
++    }
++  };
++
++  using SharedStorage = typename cutlass::platform::conditional<
++      kSingleValueIteration || kKeepOutputInRF,
++      SharedStorageEpilogueAtEnd,
++      SharedStorageEpilogueInLoop>::type;
++
++  static bool __host__ check_supported(Params const& p) {
++    CHECK_ALIGNED_PTR(p.query_ptr, kAlignmentQ);
++    CHECK_ALIGNED_PTR(p.key_ptr, kAlignmentK);
++    CHECK_ALIGNED_PTR(p.value_ptr, kAlignmentV);
++    if (kSupportsBias) {
++      CHECK_ALIGNED_PTR(p.attn_bias_ptr, kAlignmentQ);
++      TORCH_CHECK(
++          p.num_batches <= 1 || p.bias_strideB % kAlignmentQ == 0,
++          "attn_bias is not correctly aligned (strideB). ",
++          "attn_bias.stride( 0) = ", p.bias_strideB, ", and should be a "
++          "multiple of ", kAlignmentQ, ".");
++      TORCH_CHECK(
++          p.num_heads <= 1 || p.bias_strideH % kAlignmentQ == 0,
++          "attn_bias is not correctly aligned (strideH). "
++          "attn_bias.stride(1) = ", p.bias_strideH, ", and should be a "
++          "multiple of ", kAlignmentQ, ".");
++      TORCH_CHECK(
++          p.num_queries <= 1 || p.bias_strideM % kAlignmentQ == 0,
++          "attn_bias is not correctly aligned (strideM). "
++          "attn_bias.stride(2) = ", p.bias_strideM, ", and should be a "
++          "multiple of ", kAlignmentQ, ".");
++    }
++    TORCH_CHECK(
++        p.q_strideM % kAlignmentQ == 0,
++        "query is not correctly aligned (strideM)");
++    TORCH_CHECK(
++        p.k_strideM % kAlignmentK == 0,
++        "key is not correctly aligned (strideM)");
++    TORCH_CHECK(
++        p.v_strideM % kAlignmentV == 0,
++        "value is not correctly aligned (strideM)");
++    TORCH_CHECK(
++        p.num_heads <= 1 || p.q_strideH % kAlignmentQ == 0,
++        "query is not correctly aligned (strideH)");
++    TORCH_CHECK(
++        p.num_heads <= 1 || p.k_strideH % kAlignmentK == 0,
++        "key is not correctly aligned (strideH)");
++    TORCH_CHECK(
++        p.num_heads <= 1 || p.v_strideH % kAlignmentV == 0,
++        "value is not correctly aligned (strideH)");
++    TORCH_CHECK(p.q_heads_per_kv > 0, "invalid GQA group size");
++    TORCH_CHECK(
++        p.custom_mask_type < NumCustomMaskTypes,
++        "invalid value for `custom_mask_type`");
++    if (p.window_size > 0) {
++      TORCH_CHECK(
++          p.custom_mask_type == CausalFromTopLeft ||
++              p.custom_mask_type == CausalFromBottomRight,
++          "custom_mask_type not supported");
++    }
++    return true;
++  }
++
++  static void CUTLASS_DEVICE attention_kernel(Params& p) {
++    // In this block, we will only ever:
++    // - read query[query_start:query_end, :]
++    // - write to output[query_start:query_end, :]
++
++    extern __shared__ char smem_buffer[];
++    SharedStorage& shared_storage = *((SharedStorage*)smem_buffer);
++    auto& m_prime = shared_storage.m_prime;
++    auto& s_prime = shared_storage.s_prime;
++    auto& mi = shared_storage.mi;
++    auto& out_rescale = shared_storage.out_rescale;
++    const uint32_t query_start = blockIdx.x * kQueriesPerBlock;
++
++    static_assert(kQueriesPerBlock < kNumWarpsPerBlock * kWarpSize, "");
++    if (thread_id() < kQueriesPerBlock) {
++      s_prime[thread_id()] = accum_t(0);
++      out_rescale[thread_id()] = accum_t(1.0);
++      m_prime[thread_id()] =
++          -cutlass::platform::numeric_limits<accum_t>::infinity();
++      mi[thread_id()] = -cutlass::platform::numeric_limits<accum_t>::infinity();
++    }
++    typename MM1::Mma::FragmentC accum_o;
++    accum_o.clear();
++
++    auto createOutputIter = [&](int col) -> typename MM1::OutputTileIterator {
++      using OutputTileIterator = typename MM1::OutputTileIterator;
++      return OutputTileIterator(
++          typename OutputTileIterator::Params{(int32_t)p.o_strideM},
++          p.output_ptr,
++          typename OutputTileIterator::TensorCoord{
++              p.num_queries, p.head_dim_value},
++          thread_id(),
++          {0, col});
++    };
++
++    auto createOutputAccumIter = [&](int col) ->
++        typename MM1::OutputTileIteratorAccum {
++          using OutputTileIteratorAccum = typename MM1::OutputTileIteratorAccum;
++          return OutputTileIteratorAccum(
++              typename OutputTileIteratorAccum::Params{
++                  (int32_t)(p.head_dim_value * p.num_heads)},
++              p.output_accum_ptr,
++              typename OutputTileIteratorAccum::TensorCoord{
++                  p.num_queries, p.head_dim_value},
++              thread_id(),
++              {0, col});
++        };
++
++    curandStatePhilox4_32_10_t curand_state_init;
++    if (kSupportsDropout && p.use_dropout) {
++      const auto [seed, offset] = at::cuda::philox::unpack(p.rng_engine_inputs);
++      if (p.rng_engine_inputs.captured_) {
++        // See Note [Seed and Offset Device]
++        // When we are in cuda graph capture mode the seed and offset are stored
++        // on device We pass in int64_t* seed, and int64_t* offset to act as
++        // scratch space for storing the rng state during the forward pass and
++        // saving for backwards.
++        *p.seed = seed;
++        *p.extragraph_offset = offset;
++      }
++      // each element of the attention matrix P with shape
++      // (batch_sz, n_heads, n_queries, n_keys) is associated with a single
++      // offset in RNG sequence. we initialize the RNG state with offset that
++      // starts at the beginning of a (n_queries, n_keys) matrix for this
++      // block's batch_id and head_id
++      // initializing rng state is very expensive, so we run once per kernel,
++      // rather than once per iteration. each iteration takes a copy of the
++      // initialized RNG state and offsets it as needed.
++      curand_init(
++          seed,
++          0,
++          offset + p.dropout_batch_head_rng_offset,
++          &curand_state_init);
++    }
++
++    // Iterate through keys
++    for (int32_t iter_key_start = 0; iter_key_start < p.num_keys;
++         iter_key_start += kKeysPerBlock) {
++      if (p.window_size > 0) {
++        // don't compute anything if below attention band
++        if (iter_key_start + kKeysPerBlock <
++            int32_t(query_start + p.causal_diagonal_offset) - p.window_size) {
++          continue;
++        }
++      }
++      int32_t problem_size_0_m =
++          cutlass::fast_min((int32_t)kQueriesPerBlock, p.num_queries);
++      int32_t problem_size_0_n = cutlass::fast_min(
++          int32_t(kKeysPerBlock), p.num_keys - iter_key_start);
++      int32_t const& problem_size_0_k = p.head_dim;
++      int32_t const& problem_size_1_n = p.head_dim_value;
++      int32_t const& problem_size_1_k = problem_size_0_n;
++
++      auto prologueV = [&](int blockN) {
++        typename MM1::Mma::IteratorB iterator_V(
++            typename MM1::IteratorB::Params{typename MM1::LayoutB(p.v_strideM)},
++            const_cast<scalar_t*>(p.value_ptr + iter_key_start * p.v_strideM),
++            {problem_size_1_k, problem_size_1_n},
++            thread_id(),
++            cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
++        MM1::Mma::prologue(
++            shared_storage.after_mm0.mm1,
++            iterator_V,
++            thread_id(),
++            problem_size_1_k);
++      };
++
++      __syncthreads(); // Need to have shared memory initialized, and `m_prime`
++                       // updated from end of prev iter
++      //
++      // MATMUL: Q.K_t
++      //
++      // Computes the block-matrix product of:
++      // (a) query[query_start:query_end, :]
++      // with
++      // (b) key[iter_key_start:iter_key_start + kKeysPerBlock]
++      // and stores that into `shared_storage.si`
++      //
++
++      // Compute threadblock location
++      cutlass::gemm::GemmCoord tb_tile_offset = {0, 0, 0};
++
++      cutlass::MatrixCoord tb_offset_A{
++          tb_tile_offset.m() * MM0::Mma::Shape::kM, tb_tile_offset.k()};
++
++      cutlass::MatrixCoord tb_offset_B{
++          tb_tile_offset.k(), tb_tile_offset.n() * MM0::Mma::Shape::kN};
++
++      // Construct iterators to A and B operands
++      typename MM0::IteratorA iterator_A(
++          typename MM0::IteratorA::Params(
++              typename MM0::MmaCore::LayoutA(p.q_strideM)),
++          const_cast<scalar_t*>(p.query_ptr),
++          {problem_size_0_m, problem_size_0_k},
++          thread_id(),
++          tb_offset_A);
++
++      typename MM0::IteratorB iterator_B(
++          typename MM0::IteratorB::Params(
++              typename MM0::MmaCore::LayoutB(p.k_strideM)),
++          const_cast<scalar_t*>(p.key_ptr + iter_key_start * p.k_strideM),
++          {problem_size_0_k, problem_size_0_n},
++          thread_id(),
++          tb_offset_B);
++
++      auto my_warp_id = warp_uniform(warp_id());
++      auto my_lane_id = lane_id();
++
++      // Construct thread-scoped matrix multiply
++      typename MM0::Mma mma(
++          shared_storage.mm0, thread_id(), my_warp_id, my_lane_id);
++
++      typename MM0::Mma::FragmentC accum;
++
++      accum.clear();
++
++      auto gemm_k_iterations =
++          (problem_size_0_k + MM0::Mma::Shape::kK - 1) / MM0::Mma::Shape::kK;
++
++      // Compute threadblock-scoped matrix multiply-add
++      mma(gemm_k_iterations, accum, iterator_A, iterator_B, accum);
++      __syncthreads();
++
++      if (kPreloadV) {
++        prologueV(0);
++      }
++
++      typename MM0::Mma::Operator::IteratorC::TensorCoord
++          iteratorC_tile_offset = {
++              (tb_tile_offset.m() * MM0::Mma::WarpCount::kM) +
++                  (my_warp_id % MM0::Mma::WarpCount::kM),
++              (tb_tile_offset.n() * MM0::Mma::WarpCount::kN) +
++                  (my_warp_id / MM0::Mma::WarpCount::kM)};
++
++      // multiply by scaling factor
++      if (kSupportsBias) {
++        accum =
++            cutlass::multiplies<typename MM0::Mma::FragmentC>()(p.scale, accum);
++      }
++
++      // apply attention bias if applicable
++      if (kSupportsBias && p.attn_bias_ptr != nullptr) {
++        // Pij += rounded(Rh + Rw), without materializing the quadratic mask.
++        auto lane_offset = MM0::AccumLambdaIterator::get_lane_offset(
++            my_lane_id, my_warp_id, iteratorC_tile_offset);
++        MM0::AccumLambdaIterator::iterateRows(
++            lane_offset,
++            [&](int accum_m) {},
++            [&](int accum_m, int accum_n, int idx) {
++              if (accum_m < problem_size_0_m && accum_n < problem_size_0_n) {
++                int key = iter_key_start + accum_n;
++                scalar_t bias = scalar_t(float(p.attn_bias_ptr[accum_m * p.bias_strideM + key / kBiasWidth_]) +
++                                         float(p.attn_bias_w_ptr[accum_m * p.bias_strideM + key % kBiasWidth_]));
++                accum[idx] += float(bias);
++              }
++            },
++            [&](int accum_m) {});
++      }
++
++      // Mask out last if causal
++      // This is only needed if upper-right corner of current query / key block
++      // intersects the mask Coordinates of upper-right corner of current block
++      // is y=query_start x=min(iter_key_start + kKeysPerBlock, num_keys)) The
++      // first masked element is x = y + offset -> query_start + offset There is
++      // intersection (and we need to mask) if min(iter_key_start +
++      // kKeysPerBlock, num_keys)) >= query_start + offset
++      if (p.custom_mask_type &&
++          cutlass::fast_min(iter_key_start + kKeysPerBlock, p.num_keys) >=
++              (query_start + p.causal_diagonal_offset)) {
++        auto query_start = blockIdx.x * kQueriesPerBlock;
++        auto lane_offset = MM0::AccumLambdaIterator::get_lane_offset(
++            my_lane_id, my_warp_id, iteratorC_tile_offset);
++        int32_t last_col;
++        MM0::AccumLambdaIterator::iterateRows(
++            lane_offset,
++            [&](int accum_m) {
++              // last absolute col is (last absolute query + offset)
++              // last local col is (last absolute query + offset -
++              // iter_key_start)
++              last_col = query_start + accum_m + p.causal_diagonal_offset -
++                  iter_key_start;
++            },
++            [&](int accum_m, int accum_n, int idx) {
++              if (accum_n > last_col) {
++                accum[idx] =
++                    -cutlass::platform::numeric_limits<accum_t>::infinity();
++              }
++            },
++            [&](int accum_m) {});
++      }
++
++      // Mask out lower left corner of block if window_size > 0
++      // only required if current block intersects with the lower left corner
++      // block starts at x_lowerleft = iter_key_start // y = query_start +
++      // kQueriesPerBlock first non masked value at this y is : x_first =
++      // query_start + kQueriesPerBlock - window_size mask if x_fist >
++      // x_lowerleft
++
++      if (p.window_size > 0 &&
++          (query_start + p.causal_diagonal_offset +
++               cutlass::fast_min(
++                   int32_t(kQueriesPerBlock), int32_t(p.num_queries)) -
++               p.window_size >=
++           iter_key_start)) {
++        auto query_start = blockIdx.x * kQueriesPerBlock;
++        auto lane_offset = MM0::AccumLambdaIterator::get_lane_offset(
++            my_lane_id, my_warp_id, iteratorC_tile_offset);
++        int32_t first_col;
++        const int32_t offset = query_start + p.causal_diagonal_offset -
++            p.window_size - iter_key_start;
++        MM0::AccumLambdaIterator::iterateRows(
++            lane_offset,
++            [&](int accum_m) { first_col = accum_m + offset; },
++            [&](int accum_m, int accum_n, int idx) {
++              if (accum_n <= first_col) {
++                accum[idx] =
++                    -cutlass::platform::numeric_limits<accum_t>::infinity();
++              }
++            },
++            [&](int accum_m) {});
++        // print_warp_accum<MM0::AccumLambdaIterator>(accum, lane_offset, 12,
++        // 12);
++      }
++
++      // Update `mi` from accum stored in registers
++      // Also does accum[i] <- exp(accum[i] - mi)
++      iterative_softmax<typename MM0::Mma::Operator::IteratorC>(
++          accum_o,
++          accum,
++          mi,
++          m_prime,
++          s_prime,
++          out_rescale,
++          shared_storage.addition_storage,
++          my_lane_id,
++          thread_id(),
++          my_warp_id,
++          p.num_keys - iter_key_start,
++          iter_key_start == 0,
++          iteratorC_tile_offset,
++          kSupportsBias ? 1.0f : p.scale);
++
++      // Output results to shared-memory
++      int warp_idx_mn_0 = my_warp_id %
++          (MM0::Mma::Base::WarpCount::kM * MM0::Mma::Base::WarpCount::kN);
++      auto output_tile_coords = cutlass::MatrixCoord{
++          warp_idx_mn_0 % MM0::Mma::Base::WarpCount::kM,
++          warp_idx_mn_0 / MM0::Mma::Base::WarpCount::kM};
++
++      MM0::B2bGemm::accumToSmem(
++          shared_storage.after_mm0.si, accum, my_lane_id, output_tile_coords);
++
++      __syncthreads();
++
++      // apply dropout (if applicable) after we've written Pij to smem.
++      // dropout is applied by multiplying each element of Pij by:
++      // - 0 with probability dropout_p
++      // - 1 / (1 - dropout_p) with probability 1 - dropout_p
++      //
++      // for backward purposes we want to be able to map each element of the
++      // attention matrix to the same random uniform number as the one we used
++      // in forward, without needing to use the same iteration order or having
++      // to store the dropout matrix. its possible to do this in registers but
++      // it ends up being very slow because each thread having noncontiguous
++      // strips of the Pij tile means we have to skip around a lot, and also
++      // have to generate a single random number at a time
++      if (kSupportsDropout && p.use_dropout) {
++        auto si = shared_storage.after_mm0.si.accum_ref();
++        // each thread handles a contiguous sequence of elements from Sij, all
++        // coming from the same row. the reason they have to come from the same
++        // row is that the sampling random numbers from a contiguous random
++        // number sequence is much more efficient than jumping around, and the
++        // linear offset of each element of S (the global matrix) maps to an
++        // offset in a random number sequence. for S, the end of a row and the
++        // beginning of the next have adjacent offsets, but for Sij, this is not
++        // necessarily the case.
++        const int num_threads = blockDim.x * blockDim.y * blockDim.z;
++        const int threads_per_row =
++            cutlass::fast_min(num_threads / problem_size_0_m, problem_size_0_n);
++        const int elts_per_thread = cutlass::round_nearest(
++            cutlass::ceil_div(problem_size_0_n, threads_per_row), 4);
++
++        const int thread_i = thread_id() / threads_per_row;
++        const int thread_start_j =
++            (thread_id() % threads_per_row) * elts_per_thread;
++
++        if (thread_i < problem_size_0_m && thread_start_j < problem_size_0_n) {
++          curandStatePhilox4_32_10_t curand_state = curand_state_init;
++          // multiply in 64-bit to avoid wraparound when
++          // num_queries * num_keys > 2^32; the backward pass computes this
++          // offset with an int64_t `query_start`, so they must match
++          skipahead(
++              static_cast<unsigned long long>(
++                  int64_t(query_start + thread_i) * p.num_keys_absolute +
++                  (iter_key_start + thread_start_j)),
++              &curand_state);
++          const float dropout_scale = 1.0 / (1.0 - p.dropout_prob);
++
++          // apply dropout scaling to elements this thread is responsible for,
++          // in chunks of 4
++          for (int sij_start_col_idx = thread_start_j; sij_start_col_idx <
++               cutlass::fast_min(thread_start_j + elts_per_thread,
++                                 problem_size_0_n);
++               sij_start_col_idx += 4) {
++            const float4 rand_uniform_quad = curand_uniform4(&curand_state);
++
++            CUTLASS_PRAGMA_UNROLL
++            for (int quad_idx = 0; quad_idx < 4; ++quad_idx) {
++              si.at({thread_i, sij_start_col_idx + quad_idx}) *=
++                  static_cast<scalar_t>(
++                      dropout_scale *
++                      ((&rand_uniform_quad.x)[quad_idx] > p.dropout_prob));
++            }
++          }
++        }
++        __syncthreads(); // p.use_dropout should have same value kernel-wide
++      }
++
++      //
++      // MATMUL: Attn . V
++      // Run the matmul `attn @ V` for a block of attn and V.
++      // `attn` is read from shared memory (in `shared_storage_si`)
++      // `V` is read from global memory (with iterator_B)
++      //
++
++      const int64_t nBlockN = kSingleValueIteration
++          ? 1
++          : ceil_div(
++                (int64_t)problem_size_1_n, int64_t(MM1::ThreadblockShape::kN));
++      for (int blockN = 0; blockN < nBlockN; ++blockN) {
++        int gemm_k_iterations =
++            (problem_size_1_k + MM1::Mma::Shape::kK - 1) / MM1::Mma::Shape::kK;
++
++        // Compute threadblock-scoped matrix multiply-add and store it in accum
++        // (in registers)
++        if (!kPreloadV) {
++          __syncthreads(); // we share shmem between mma and epilogue
++        }
++
++        typename MM1::Mma::IteratorB iterator_V(
++            typename MM1::IteratorB::Params{typename MM1::LayoutB(p.v_strideM)},
++            const_cast<scalar_t*>(p.value_ptr + iter_key_start * p.v_strideM),
++            {problem_size_1_k, problem_size_1_n},
++            thread_id(),
++            cutlass::MatrixCoord{0, blockN * MM1::Mma::Shape::kN});
++        typename MM1::Mma mma_pv(
++            // operand A: Pij_dropped in shared memory
++            shared_storage.after_mm0.si.accum_ref(),
++            // operand B: shared memory staging area for Vj, which is loaded
++            // from global memory
++            shared_storage.after_mm0.mm1.operand_B_ref(),
++            (int)thread_id(),
++            (int)my_warp_id,
++            (int)my_lane_id);
++        mma_pv.set_prologue_done(kPreloadV);
++        if (!kKeepOutputInRF) {
++          accum_o.clear();
++        }
++        mma_pv(gemm_k_iterations, accum_o, iterator_V, accum_o);
++        __syncthreads();
++
++        if (kPreloadV && !kSingleValueIteration && blockN + 1 < nBlockN) {
++          prologueV(blockN + 1);
++        }
++
++        if (!kKeepOutputInRF) {
++          int first_key = 0;
++          if (p.window_size > 0) {
++            first_key = (cutlass::fast_max(
++                             int(query_start + p.causal_diagonal_offset) -
++                                 p.window_size + 1,
++                             0) /
++                         kKeysPerBlock) *
++                kKeysPerBlock;
++          }
++
++          // int first_key_block = 0;
++          // MM1::Mma::drain_cp_asyncs(); # TODO figure out if this is needed for correctness
++          DISPATCH_BOOL(
++              iter_key_start == first_key, kIsFirst, ([&] {
++                DISPATCH_BOOL(
++                    (iter_key_start + kKeysPerBlock) >= p.num_keys,
++                    kIsLast,
++                    ([&] {
++                      using DefaultEpilogue = typename MM1::DefaultEpilogue;
++                      using DefaultOp =
++                          typename MM1::DefaultConfig::EpilogueOutputOp;
++                      using ElementCompute = typename DefaultOp::ElementCompute;
++                      using EpilogueOutputOp = typename cutlass::epilogue::
++                          thread::MemoryEfficientAttentionNormalize<
++                              typename cutlass::platform::conditional<
++                                  kIsLast,
++                                  output_t,
++                                  output_accum_t>::type,
++                              output_accum_t,
++                              DefaultOp::kCount,
++                              typename DefaultOp::ElementAccumulator,
++                              ElementCompute,
++                              kIsFirst,
++                              kIsLast,
++                              cutlass::Array<ElementCompute, kQueriesPerBlock>>;
++                      using Epilogue = typename cutlass::epilogue::threadblock::
++                          EpiloguePipelined<
++                              typename DefaultEpilogue::Shape,
++                              typename MM1::Mma::Operator,
++                              DefaultEpilogue::kPartitionsK,
++                              typename cutlass::platform::conditional<
++                                  kIsLast,
++                                  typename MM1::OutputTileIterator,
++                                  typename MM1::OutputTileIteratorAccum>::type,
++                              typename DefaultEpilogue::
++                                  AccumulatorFragmentIterator,
++                              typename DefaultEpilogue::WarpTileIterator,
++                              typename DefaultEpilogue::SharedLoadIterator,
++                              EpilogueOutputOp,
++                              typename DefaultEpilogue::Padding,
++                              DefaultEpilogue::kFragmentsPerIteration,
++                              true, // IterationsUnroll
++                              typename MM1::OutputTileIteratorAccum // Read
++                                                                    // iterator
++                              >;
++
++                      int col = blockN * MM1::Mma::Shape::kN;
++                      auto source_iter = createOutputAccumIter(col);
++                      auto dest_iter = call_conditional<
++                          kIsLast,
++                          decltype(createOutputIter),
++                          decltype(createOutputAccumIter)>::
++                          apply(createOutputIter, createOutputAccumIter, col);
++                      EpilogueOutputOp rescale(s_prime, out_rescale);
++                      Epilogue epilogue(
++                          shared_storage.epilogue_shared_storage(),
++                          thread_id(),
++                          my_warp_id,
++                          my_lane_id);
++                      epilogue(rescale, dest_iter, accum_o, source_iter);
++                    }));
++              }));
++          if (!kSingleValueIteration) {
++            __syncthreads();
++          }
++        }
++      }
++      __syncthreads(); // we modify `m_prime` after
++    }
++
++    if (kKeepOutputInRF) {
++      constexpr bool kIsFirst = true;
++      constexpr bool kIsLast = true;
++      using DefaultEpilogue = typename MM1::DefaultEpilogue;
++      using DefaultOp = typename MM1::DefaultConfig::EpilogueOutputOp;
++      using ElementCompute = typename DefaultOp::ElementCompute;
++      using EpilogueOutputOp =
++          typename cutlass::epilogue::thread::MemoryEfficientAttentionNormalize<
++              output_t, // output
++              output_accum_t, // source
++              DefaultOp::kCount,
++              typename DefaultOp::ElementAccumulator, // accum
++              output_accum_t, // compute
++              kIsFirst,
++              kIsLast,
++              cutlass::Array<ElementCompute, kQueriesPerBlock>>;
++      using Epilogue =
++          typename cutlass::epilogue::threadblock::EpiloguePipelined<
++              typename DefaultEpilogue::Shape,
++              typename MM1::Mma::Operator,
++              DefaultEpilogue::kPartitionsK,
++              typename MM1::OutputTileIterator, // destination
++              typename DefaultEpilogue::AccumulatorFragmentIterator,
++              typename DefaultEpilogue::WarpTileIterator,
++              typename DefaultEpilogue::SharedLoadIterator,
++              EpilogueOutputOp,
++              typename DefaultEpilogue::Padding,
++              DefaultEpilogue::kFragmentsPerIteration,
++              true, // IterationsUnroll
++              typename MM1::OutputTileIteratorAccum // source tile
++              >;
++      auto dest_iter = createOutputIter(0);
++      EpilogueOutputOp rescale(s_prime, out_rescale);
++      Epilogue epilogue(
++          shared_storage.epilogue_shared_storage(),
++          thread_id(),
++          warp_id(),
++          lane_id());
++      epilogue(rescale, dest_iter, accum_o);
++    }
++
++    // 7. Calculate logsumexp
++    // To make the backward easier, we pad logsumexp with `inf`
++    // this avoids a few bound checks, and is not more expensive during fwd
++    static_assert(kQueriesPerBlock < kNumWarpsPerBlock * kWarpSize, "");
++    if (p.logsumexp_ptr && thread_id() < kQueriesPerBlock) {
++      auto lse_dim = ceil_div((int32_t)p.num_queries, kAlignLSE) * kAlignLSE;
++      constexpr float kLog2e = 1.4426950408889634074; // log_2(e) = M_LOG2E
++      if (thread_id() < p.num_queries) {
++        // We set fully masked out rows to 0, the sumexp for masked out rows will be 0
++        // We update it to be 1 prior to calling log so that log(1) = 0
++        s_prime[thread_id()] = (s_prime[thread_id()] == 0) ? 1: s_prime[thread_id()];
++        mi[thread_id()] = (mi[thread_id()] == -cutlass::platform::numeric_limits<accum_t>::infinity()) ? 0: mi[thread_id()];
++        p.logsumexp_ptr[thread_id()] = accum_t(mi[thread_id()] / kLog2e) +
++            cutlass::fast_log(accum_t(s_prime[thread_id()]));
++      } else if (thread_id() < lse_dim) {
++        p.logsumexp_ptr[thread_id()] =
++            cutlass::platform::numeric_limits<accum_t>::infinity();
++      }
++    }
++  }
++
++  template <typename WarpIteratorC>
++  CUTLASS_DEVICE static void iterative_softmax(
++      typename WarpIteratorC::Fragment& frag_o, // output so far
++      typename WarpIteratorC::Fragment& frag,
++      cutlass::Array<accum_t, kQueriesPerBlock>& mi,
++      cutlass::Array<accum_t, kQueriesPerBlock>& m_prime,
++      cutlass::Array<accum_t, kQueriesPerBlock>& s_prime,
++      cutlass::Array<accum_t, kQueriesPerBlock>& out_rescale,
++      cutlass::Array<accum_t, kQueriesPerBlock * MM0::MmaCore::WarpCount::kN>&
++          addition_storage,
++      int8_t lane_id,
++      int8_t thread_id,
++      int8_t warp_id,
++      int max_col,
++      bool is_first,
++      typename WarpIteratorC::TensorCoord const& tile_offset,
++      float scaling) {
++    /* Iterates on the accumulator and corresponding position on result matrix
++
++    (1) Update `mi[r]` to the max value of the row `r`
++    (2) In a second iteration do the following:
++        (a) accum   <- exp(accum - mi)
++        (b) m_prime <- exp(m_prime - mi)
++        (c) s_prime <- s_prime * m_prime + sum(accum)
++
++    All of this is done on registers, before we store all of this
++    on shared memory for the next matmul with Value.
++    */
++    using Fragment = typename WarpIteratorC::Fragment;
++    using LambdaIterator = typename DefaultMmaAccumLambdaIterator<
++        WarpIteratorC,
++        accum_t,
++        kWarpSize>::Iterator;
++    // Convert to `accum_t` (rather than double)
++    constexpr float kLog2e = 1.4426950408889634074; // log_2(e) = M_LOG2E
++
++    static_assert(kQueriesPerBlock % kNumWarpsPerBlock == 0, "");
++    static constexpr int kLinesPerWarp = kQueriesPerBlock / kNumWarpsPerBlock;
++
++    frag = cutlass::multiplies<Fragment>()(scaling * kLog2e, frag);
++
++    auto lane_offset =
++        LambdaIterator::get_lane_offset(lane_id, warp_id, tile_offset);
++
++    // First update `mi` to the max per-row
++    {
++      accum_t max;
++      LambdaIterator::iterateRows(
++          lane_offset,
++          [&](int accum_m) {
++            max = -cutlass::platform::numeric_limits<accum_t>::infinity();
++          },
++          [&](int accum_m, int accum_n, int idx) {
++            if (accum_n < max_col) {
++              max = cutlass::fast_max(max, frag[idx]);
++            }
++          },
++          [&](int accum_m) {
++            // Having 4x atomicMax seems faster than reduce within warp
++            // first...
++            atomicMaxFloat(&mi[accum_m], max);
++          });
++    }
++
++    // Make sure we all share the update values for `mi`
++    __syncthreads();
++
++    // Doing this `exp` is quite expensive. Let's
++    // split it across the warps
++    bool restore_mi_to_minus_inf = false;
++    if (lane_id < kLinesPerWarp) {
++      int id = warp_id * kLinesPerWarp + lane_id;
++      auto m_prime_id = m_prime[id];
++      auto mi_id = mi[id];
++      bool changed = m_prime_id < mi_id; // `false` if both are -inf
++      if (changed) {
++        auto m_prime_exp = exp2f(m_prime_id - mi_id);
++        out_rescale[id] = m_prime_exp;
++        s_prime[id] *= m_prime_exp;
++      } else {
++        // Only when bias is enabled, it's possible that all the first values
++        // of attention are masked to `-inf`. In that case we want to avoid
++        // `nan = exp2f(-inf - (-inf))` so we temporarily set `mi` to 0
++        if (kSupportsBias &&
++            mi_id == -cutlass::platform::numeric_limits<accum_t>::infinity()) {
++          restore_mi_to_minus_inf = true;
++          mi[id] = 0.0f;
++        }
++        out_rescale[id] = 1.0f;
++      }
++    }
++    __syncthreads(); // Update output fragments
++    if (kKeepOutputInRF && !is_first) {
++      accum_t line_rescale;
++      LambdaIterator::iterateRows(
++          lane_offset,
++          [&](int accum_m) { line_rescale = out_rescale[accum_m]; },
++          [&](int accum_m, int accum_n, int idx) {
++            frag_o[idx] = frag_o[idx] * line_rescale;
++          },
++          [&](int accum_m) {});
++    }
++    // Update accum_m, accum_n, ...
++    {
++      accum_t mi_row, total_row;
++      LambdaIterator::iterateRows(
++          lane_offset,
++          [&](int accum_m) { mi_row = mi[accum_m]; },
++          [&](int accum_m, int accum_n, int idx) {
++            frag[idx] =
++                (accum_n < max_col) ? exp2f(frag[idx] - mi_row) : accum_t(0.0);
++          },
++          [&](int accum_m) {});
++      LambdaIterator::iterateRows(
++          lane_offset,
++          [&](int accum_m) { total_row = 0.0; },
++          [&](int accum_m, int accum_n, int idx) { total_row += frag[idx]; },
++          [&](int accum_m) {
++            if (LambdaIterator::reduceSameRow(
++                    lane_id, total_row, [](accum_t a, accum_t b) {
++                      return a + b;
++                    })) {
++              // NOTE: we could atomically add `total_row` to `s_prime`, but
++              // it's faster (and deterministic) to avoid atomics here
++              addition_storage
++                  [accum_m + kQueriesPerBlock * tile_offset.column()] =
++                      total_row;
++            }
++          });
++    }
++    __syncthreads();
++    if (lane_id < kLinesPerWarp) {
++      int id = warp_id * kLinesPerWarp + lane_id;
++      accum_t total_row = s_prime[id];
++      if (restore_mi_to_minus_inf) {
++        // Restore `mi`, see above when we set `restore_mi_to_minus_inf=true`
++        mi[id] = -cutlass::platform::numeric_limits<accum_t>::infinity();
++      } else {
++        m_prime[id] = mi[id];
++      }
++      CUTLASS_PRAGMA_UNROLL
++      for (int i = 0; i < MM0::MmaCore::WarpCount::kN; ++i) {
++        total_row += addition_storage[id + kQueriesPerBlock * i];
++      }
++      s_prime[id] = total_row;
++    }
++  }
++
++  static CUTLASS_DEVICE int8_t lane_id() {
++    return threadIdx.x;
++  }
++  static CUTLASS_DEVICE int8_t warp_id() {
++    return threadIdx.y;
++  }
++  static CUTLASS_DEVICE int16_t thread_id() {
++    return threadIdx.x + threadIdx.y * blockDim.x;
++  }
++};
++
++template <typename AK>
++__global__ void __launch_bounds__(AK::kNumThreads, AK::kMinBlocksPerSm)
++    attention_kernel_batched_impl(typename AK::Params p) {
++  if (!p.advance_to_block()) {
++    return;
++  }
++  AK::attention_kernel(p);
++}
++
++template <typename AK>
++__global__ void __launch_bounds__(AK::kNumThreads, AK::kMinBlocksPerSm)
++    attention_kernel_batched(typename AK::Params params);
++
++} // namespace SamRelAttention
++
++#else
++#error "This file should not be included when either TORCH_STABLE_ONLY or TORCH_TARGET_VERSION is defined."
++#endif  // !defined(TORCH_STABLE_ONLY) && !defined(TORCH_TARGET_VERSION)
+diff -ruN a/sglang/python/sglang/kernels/jit/csrc/attention/unlimited_ocr_norm_rope.cuh b/sglang/python/sglang/kernels/jit/csrc/attention/unlimited_ocr_norm_rope.cuh
+--- a/sglang/python/sglang/kernels/jit/csrc/attention/unlimited_ocr_norm_rope.cuh
++++ b/sglang/python/sglang/kernels/jit/csrc/attention/unlimited_ocr_norm_rope.cuh
+@@ -0,0 +1,100 @@
++#include <cuda_bf16.h>
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.cuh>
++
++namespace {
++
++__device__ __forceinline__ __nv_bfloat16 rounded_page_rotation(
++    float x, float other, float cosine, float sine, bool negate) {
++  // Preserve the two BF16 products and the BF16 addition in page2d RoPE.
++  const auto a = __float2bfloat16_rn(x * cosine);
++  const auto b = __float2bfloat16_rn((negate ? -other : other) * sine);
++  return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
++}
++
++__global__ void unlimited_ocr_norm_rope_kernel(
++    const __nv_bfloat16* q, const __nv_bfloat16* k,
++    const __nv_bfloat16* iq, const __nv_bfloat16* ik,
++    __nv_bfloat16* oq, __nv_bfloat16* ok,
++    __nv_bfloat16* oiq, __nv_bfloat16* oik,
++    const __nv_bfloat16* wq, const __nv_bfloat16* wk,
++    const __nv_bfloat16* cm, const __nv_bfloat16* sm,
++    const __nv_bfloat16* ci, const __nv_bfloat16* si,
++    int nq, int nk, int64_t sq, int64_t sk, int64_t siq, int64_t sik,
++    float eps) {
++  const int64_t row = blockIdx.x;
++  const int head = blockIdx.y;
++  const int lane = threadIdx.x;
++  if (head < nq + nk) {
++    const auto* x = head < nq ? q + row * sq + head * 128
++                              : k + row * sk + (head - nq) * 128;
++    auto* out = head < nq ? oq + (row * nq + head) * 128
++                          : ok + (row * nk + head - nq) * 128;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      const int d = lane * 4 + i;
++      out[d] = rounded_page_rotation(
++          __bfloat162float(x[d]), __bfloat162float(x[d ^ 64]),
++          __bfloat162float(cm[row * 128 + d]),
++          __bfloat162float(sm[row * 128 + d]), d < 64);
++    }
++  } else {
++    const auto* x = head == nq + nk ? iq + row * siq : ik + row * sik;
++    const auto* w = head == nq + nk ? wq : wk;
++    auto* out = head == nq + nk ? oiq + row * 128 : oik + row * 128;
++    float values[8];
++    float sum = 0.0f;
++    // Match the 128-column Gemma RMSNorm: eight consecutive values per
++    // thread, a sequential local sum, then ascending butterfly offsets.
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      values[i] = lane < 16 ? __bfloat162float(x[lane * 8 + i]) : 0.0f;
++      sum += values[i] * values[i];
++    }
++#pragma unroll
++    for (int offset = 1; offset < 16; offset *= 2) {
++      sum += __shfl_xor_sync(0xffffffff, sum, offset, 16);
++    }
++    const float inv = rsqrtf(__fadd_rn(__fmul_rn(sum, 1.0f / 128.0f), eps));
++    if (lane < 16) {
++#pragma unroll
++      for (int i = 0; i < 8; ++i) {
++        const int d = lane * 8 + i;
++        const int other = d ^ 64;
++        // Normalization is rounded before rotation, just as with separate
++        // norm and RoPE tensors. Read opposite-half inputs without aliasing
++        // any outputs, so independent heads and rows never race.
++        const float y = __bfloat162float(__float2bfloat16_rn(
++            (values[i] * inv) * (1.0f + __bfloat162float(w[d]))));
++        const float yo = __bfloat162float(__float2bfloat16_rn(
++            (__bfloat162float(x[other]) * inv) *
++            (1.0f + __bfloat162float(w[other]))));
++        out[d] = rounded_page_rotation(
++            y, yo, __bfloat162float(ci[row * 128 + d]),
++            __bfloat162float(si[row * 128 + d]), d < 64);
++      }
++    }
++  }
++}
++
++}  // namespace
++
++void unlimited_ocr_norm_rope(
++    tvm::ffi::TensorView q, tvm::ffi::TensorView k,
++    tvm::ffi::TensorView iq, tvm::ffi::TensorView ik,
++    tvm::ffi::TensorView oq, tvm::ffi::TensorView ok,
++    tvm::ffi::TensorView oiq, tvm::ffi::TensorView oik,
++    tvm::ffi::TensorView wq, tvm::ffi::TensorView wk,
++    tvm::ffi::TensorView cm, tvm::ffi::TensorView sm,
++    tvm::ffi::TensorView ci, tvm::ffi::TensorView si, double eps) {
++  auto ptr = [](tvm::ffi::TensorView t) {
++    return static_cast<__nv_bfloat16*>(t.data_ptr());
++  };
++  const int nq = q.size(1) / 128;
++  const int nk = k.size(1) / 128;
++  sglang::host::LaunchKernel(dim3(q.size(0), nq + nk + 2), 32, q.device())(
++      unlimited_ocr_norm_rope_kernel,
++      ptr(q), ptr(k), ptr(iq), ptr(ik), ptr(oq), ptr(ok), ptr(oiq), ptr(oik),
++      ptr(wq), ptr(wk), ptr(cm), ptr(sm), ptr(ci), ptr(si), nq, nk,
++      q.stride(0), k.stride(0), iq.stride(0), ik.stride(0), float(eps));
++}
+diff -ruN a/sglang/python/sglang/kernels/jit/csrc/elementwise/strided_silu.cuh b/sglang/python/sglang/kernels/jit/csrc/elementwise/strided_silu.cuh
+--- a/sglang/python/sglang/kernels/jit/csrc/elementwise/strided_silu.cuh
++++ b/sglang/python/sglang/kernels/jit/csrc/elementwise/strided_silu.cuh
+@@ -0,0 +1,68 @@
++#include "activation.cuh"
++
++namespace sglang {
++
++struct StridedSiluParams {
++  const void* __restrict__ input;
++  void* __restrict__ output;
++  uint64_t input_stride_vec;
++  uint32_t hidden_vecs;
++  uint32_t num_items;
++};
++
++template <typename T, bool kUsePDL>
++__global__ void strided_silu_kernel(const __grid_constant__ StridedSiluParams p) {
++  using namespace device;
++  constexpr auto kVecSize = kMaxVecBytes / sizeof(T);
++  using vec_t = AlignedVector<T, kVecSize>;
++  const auto item = blockIdx.x * blockDim.x + threadIdx.x;
++  if (item >= p.num_items) return;
++  const auto row = item / p.hidden_vecs;
++  const auto column = item % p.hidden_vecs;
++  const auto offset = row * p.input_stride_vec + column;
++  PDLWaitPrimary<kUsePDL>();
++  const auto input = assume_global(p.input);
++  vec_t gate, up, output;
++  gate.load(input, offset);
++  up.load(input, offset + p.hidden_vecs);
++#pragma unroll
++  for (int i = 0; i < kVecSize; ++i) {
++    const float g = cast<fp32_t>(gate[i]);
++    const float u = cast<fp32_t>(up[i]);
++    // Use exactly the activation and final rounding of act_and_mul_kernel.
++    output[i] = cast<T>(apply_activation_f32<ActivationKind::kSiLU, true>(g) * u);
++  }
++  output.store(p.output, item);
++  PDLTriggerSecondary<kUsePDL>();
++}
++
++template <typename T, bool kUsePDL>
++void strided_silu(tvm::ffi::TensorView input, tvm::ffi::TensorView output) {
++  using namespace host;
++  constexpr auto kVecSize = device::kMaxVecBytes / sizeof(T);
++  constexpr uint32_t kThreads = 256;
++  auto rows = SymbolicSize{"rows"};
++  auto width = SymbolicSize{"width"};
++  auto hidden = SymbolicSize{"hidden"};
++  auto stride = SymbolicSize{"input_stride"};
++  auto device = SymbolicDevice{};
++  device.set_options<kDLGPU>();
++  TensorMatcher({rows, width})
++      .with_strides({stride, 1}).with_dtype<T>().with_device(device).verify(input);
++  TensorMatcher({rows, hidden}).with_dtype<T>().with_device(device).verify(output);
++  RuntimeCheck(width.unwrap() == 2 * hidden.unwrap(), "invalid gated activation width");
++  RuntimeCheck(stride.unwrap() >= width.unwrap(), "input rows overlap");
++  RuntimeCheck(hidden.unwrap() % kVecSize == 0 && stride.unwrap() % kVecSize == 0,
++               "activation rows must be vector aligned");
++  const uint64_t items = rows.unwrap() * (hidden.unwrap() / kVecSize);
++  RuntimeCheck(items <= std::numeric_limits<uint32_t>::max(), "too many activation items");
++  if (items == 0) return;
++  const auto params = StridedSiluParams{
++      input.data_ptr(), output.data_ptr(),
++      static_cast<uint64_t>(stride.unwrap() / kVecSize),
++      static_cast<uint32_t>(hidden.unwrap() / kVecSize), static_cast<uint32_t>(items)};
++  LaunchKernel(div_ceil(static_cast<uint32_t>(items), kThreads), kThreads, device.unwrap())
++      .enable_pdl(kUsePDL)(strided_silu_kernel<T, kUsePDL>, params);
++}
++
++}  // namespace sglang
+diff -ruN a/sglang/python/sglang/kernels/jit/csrc/minimax/fused_store_kv_index.cuh b/sglang/python/sglang/kernels/jit/csrc/minimax/fused_store_kv_index.cuh
+--- a/sglang/python/sglang/kernels/jit/csrc/minimax/fused_store_kv_index.cuh
++++ b/sglang/python/sglang/kernels/jit/csrc/minimax/fused_store_kv_index.cuh
+@@ -118,12 +118,18 @@
+   auto device = SymbolicDevice{};
+   device.set_options<kDLGPU>();
+ 
+-  // All cache/source tensors share the same store dtype (fast-path precondition).
++  // K can be a contiguous RoPE result while V remains a row-strided slice of
++  // a packed projection. Share their shape and dtype, but bind each stride
++  // independently; the device parameters already carry separate strides.
++  TensorMatcher({B, Mrow})  //
++      .with_strides({-1, 1})
++      .with_dtype(dtype)
++      .with_device(device)
++      .verify(k);
+   TensorMatcher({B, Mrow})  //
+       .with_strides({-1, 1})
+       .with_dtype(dtype)
+       .with_device(device)
+-      .verify(k)
+       .verify(v);
+   TensorMatcher({-1, Mrow})  //
+       .with_strides({-1, 1})
+diff -ruN a/sglang/python/sglang/kernels/ops/activation/strided_silu.py b/sglang/python/sglang/kernels/ops/activation/strided_silu.py
+--- a/sglang/python/sglang/kernels/ops/activation/strided_silu.py
++++ b/sglang/python/sglang/kernels/ops/activation/strided_silu.py
+@@ -0,0 +1,35 @@
++"""SiLU-and-multiply for row-strided slices of a packed projection."""
++
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++from sglang.srt.utils.custom_op import register_custom_op
++
++
++@cache_once
++def _module(dtype):
++    args = make_cpp_args(dtype, is_arch_support_pdl())
++    return load_jit(
++        "strided_silu",
++        *args,
++        cuda_files=["elementwise/strided_silu.cuh"],
++        cuda_wrappers=[("run", f"sglang::strided_silu<{args}>")],
++    )
++
++
++@register_custom_op(mutates_args=["output"])
++def _run_silu_and_mul_strided(input: torch.Tensor, output: torch.Tensor) -> None:
++    _module(input.dtype).run(input, output)
++
++
++def silu_and_mul_strided(input: torch.Tensor) -> torch.Tensor:
++    output = torch.empty(
++        (input.shape[0], input.shape[1] // 2), dtype=input.dtype, device=input.device
++    )
++    _run_silu_and_mul_strided(input, output)
++    return output
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/sam_attention.py b/sglang/python/sglang/kernels/ops/attention/sam_attention.py
+--- a/sglang/python/sglang/kernels/ops/attention/sam_attention.py
++++ b/sglang/python/sglang/kernels/ops/attention/sam_attention.py
+@@ -0,0 +1,35 @@
++"""SAM attention with on-demand decomposed bias and stock SDPA arithmetic."""
++
++from pathlib import Path
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++
++@cache_once
++def _module(width: int):
++    return load_jit(
++        "sam_rel_attention",
++        str(width),
++        cuda_files=["attention/sam_rel_attention.cuh"],
++        cuda_wrappers=[("run", f"sam_attention_cuda<{width}>")],
++        extra_include_paths=[str(Path(torch.__file__).parent / "include")],
++        extra_dependencies=["cutlass"],
++    )
++
++
++def sam_attention(q, k, v, rel_h, rel_w):
++    """Attend to every image key without allocating a quadratic bias tensor.
++
++    The CUDA implementation uses the same BF16 bias rounding, matrix products,
++    and softmax reductions as the memory-efficient SDPA backend.
++    """
++    batch, heads, queries, dim = q.shape
++    output = torch.empty(
++        (batch, queries, heads, dim), device=q.device, dtype=q.dtype
++    ).permute(0, 2, 1, 3)
++    _module(rel_w.shape[-1]).run(
++        output, q, k, v, rel_h.contiguous(), rel_w.contiguous()
++    )
++    return output
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/norm_rope.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/norm_rope.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/norm_rope.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/norm_rope.py
+@@ -0,0 +1,47 @@
++"""Fused BF16 router normalization and 128-dimensional page2d rotation."""
++
++import torch
++
++from sglang.kernels.jit.utils import cache_once, load_jit
++
++
++@cache_once
++def _module():
++    return load_jit(
++        "unlimited_ocr_norm_rope",
++        cuda_files=["attention/unlimited_ocr_norm_rope.cuh"],
++        cuda_wrappers=[("run", "unlimited_ocr_norm_rope")],
++    )
++
++
++def try_norm_rope(q, k, iq, ik, wq, wk, cm, sm, ci, si, eps):
++    """Return four transformed tensors, or None for unsupported layouts.
++
++    Each router head uses the same local and warp reduction order as the
++    128-column Gemma RMSNorm. Its BF16 result is rounded before the rotation.
++    """
++    tensors = (q, k, iq, ik, wq, wk, cm, sm, ci, si)
++    if (
++        q.ndim != 2
++        or not q.is_cuda
++        or not all(t.dtype == torch.bfloat16 and t.device == q.device for t in tensors)
++    ):
++        return None
++    rows = q.shape[0]
++    if rows == 0 or not all(
++        t.ndim == 2 and t.shape[0] == rows and t.stride(1) == 1 for t in (q, k, iq, ik)
++    ):
++        return None
++    if q.shape[1] % 128 or k.shape[1] % 128:
++        return None
++    if iq.shape[1] != 128 or ik.shape[1] != 128:
++        return None
++    if not all(t.shape == (128,) and t.is_contiguous() for t in (wq, wk)):
++        return None
++    if not all(t.shape == (rows, 128) and t.is_contiguous() for t in (cm, sm, ci, si)):
++        return None
++    outputs = tuple(
++        torch.empty(t.shape, dtype=t.dtype, device=t.device) for t in (q, k, iq, ik)
++    )
++    _module().run(q, k, iq, ik, *outputs, wq, wk, cm, sm, ci, si, eps)
++    return outputs
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/page2d_rope.py
+@@ -129,6 +129,7 @@
+             x_ptr,
+             o_ptr,
+             base,
++            out_base,
+             cos_ptr,
+             sin_ptr,
+             crow,
+@@ -156,7 +157,7 @@
+             u = v.to(tl.uint32, bitcast=True)
+             u = u + 0x7FFF + ((u >> 16) & 1)
+             o = (u & 0xFFFF0000).to(tl.float32, bitcast=True).to(x.dtype)
+-            tl.store(o_ptr + base + d, o)
++            tl.store(o_ptr + out_base + d, o)
+ 
+         @triton.jit
+         def _k2(
+@@ -170,6 +171,8 @@
+             ny,
+             sx,
+             sy,
++            sox,
++            soy,
+             sc,
+             HD: tl.constexpr,
+             HALF: tl.constexpr,
+@@ -180,12 +183,23 @@
+             h = pid % total
+             crow = row * sc
+             if h < nx:
+-                _row(x_ptr, ox_ptr, row * sx + h * HD, cos_ptr, sin_ptr, crow, HD, HALF)
++                _row(
++                    x_ptr,
++                    ox_ptr,
++                    row * sx + h * HD,
++                    row * sox + h * HD,
++                    cos_ptr,
++                    sin_ptr,
++                    crow,
++                    HD,
++                    HALF,
++                )
+             else:
+                 _row(
+                     y_ptr,
+                     oy_ptr,
+                     row * sy + (h - nx) * HD,
++                    row * soy + (h - nx) * HD,
+                     cos_ptr,
+                     sin_ptr,
+                     crow,
+@@ -205,8 +219,10 @@
+         and y.dtype == torch.bfloat16
+         and t > 0
+         and y.shape[0] == t
+-        and x.is_contiguous()
+-        and y.is_contiguous()
++        and x.ndim == 2
++        and y.ndim == 2
++        and x.stride(1) == 1
++        and y.stride(1) == 1
+         and cos.is_contiguous()
+         and sin.is_contiguous()
+         and cos.dtype == x.dtype
+@@ -249,6 +265,8 @@
+         ny,
+         x.stride(0),
+         y.stride(0),
++        ox.stride(0),
++        oy.stride(0),
+         cos.stride(0),
+         HD=head_dim,
+         HALF=head_dim // 2,
+diff -ruN a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
+--- a/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
++++ b/sglang/python/sglang/kernels/ops/attention/unlimited_ocr_dash/route.py
+@@ -111,11 +111,16 @@
+     CHUNK: tl.constexpr,
+     REL: tl.constexpr,
+     FIT_SEL: tl.constexpr,
++    win_ptr=None,
++    stride_win_n=0,
++    NARROW_WIDTH: tl.constexpr = 0,
+ ):
+     """Block scores for one query row and one chunk of blocks.
+ 
+     ``REL`` stores block ``lo[row] + j`` at ``out[row, j]``; the image mask is left
+     to ``_entmax_kernel``, whose per-query fallback needs every remote score.
++    With ``NARROW_WIDTH``, ``fit`` selects either the window-relative buffer or
++    the full-width buffer per row, combining the two score launches.
+     """
+     row = tl.program_id(0)
+     if FIT_SEL == 1:
+@@ -125,6 +130,12 @@
+         if tl.load(fit_ptr + row) != 0:
+             return
+     c0 = tl.program_id(1) * CHUNK
++    if NARROW_WIDTH > 0:
++        use_win = tl.load(fit_ptr + row) != 0
++        if use_win and c0 >= NARROW_WIDTH:
++            return
++        out_ptr = tl.where(use_win, win_ptr, out_ptr)
++        stride_out_n = tl.where(use_win, stride_win_n, stride_out_n)
+     r = row // dql
+ 
+     seq = tl.load(sl_ptr + r).to(tl.int32)
+@@ -133,7 +144,9 @@
+ 
+     off_j = c0 + tl.arange(0, CHUNK)  # storage column
+     base = 0
+-    if REL:
++    if NARROW_WIDTH > 0:
++        base = tl.where(use_win, tl.load(lo_ptr + row).to(tl.int32), 0)
++    elif REL:
+         base = tl.load(lo_ptr + row).to(tl.int32)
+     off_w = base + off_j  # absolute block id
+     in_w = off_w < W
+@@ -246,9 +259,15 @@
+     hi2 = 0.0
+     active = cand
+     if tl.sum(cand.to(tl.int32), axis=0) > K:
+-        for _ in range(_ENTMAX_ITERS_CAP):
++        # Once the midpoint rounds to either endpoint, this update is a fixed
++        # point. Further FP32 bisections cannot change the selected blocks.
++        iteration = 0
++        converged = False
++        while (iteration < _ENTMAX_ITERS_CAP) & ~converged:
++            iteration += 1
+             mid = (lo2 + hi2) * 0.5
+             cnt = tl.sum((cand & (z > mid)).to(tl.int32), axis=0)
++            converged = (mid == lo2) | (mid == hi2)
+             lo2 = tl.where(cnt > K, mid, lo2)
+             hi2 = tl.where(cnt > K, hi2, mid)
+         active = cand & (z > hi2)
+@@ -933,7 +952,7 @@
+         HAS_WIN=has_win,
+         FIT_SEL=fit_sel,
+         REL=rel,
+-        num_warps=4,
++        num_warps=1 if block_w <= 128 else 4,
+     )
+ 
+ 
+@@ -1218,6 +1237,7 @@
+     dql: int,
+     rel: bool,
+     fit_sel: int,
++    out_win: torch.Tensor | None = None,
+ ) -> None:
+     d = idx_q.shape[-1]
+     _score_kernel[(int(idx_q.shape[0]), triton.cdiv(width, _SCORE_CHUNK))](
+@@ -1241,6 +1261,9 @@
+         CHUNK=_SCORE_CHUNK,
+         REL=rel,
+         FIT_SEL=fit_sel,
++        win_ptr=out if out_win is None else out_win,
++        stride_win_n=0 if out_win is None else out_win.stride(0),
++        NARROW_WIDTH=0 if out_win is None else out_win.shape[1],
+         num_warps=4,
+     )
+ 
+@@ -1301,28 +1324,28 @@
+         M=plan.M,
+     )
+     if plan.rel:
+-        # Narrow, window-relative: the only launch that scales with the page
+-        # span instead of the block-table width.
++        # Select the narrow or full score buffer per row in a single launch.
++        # Both paths retain the same dot products and causal masks.
+         sc_win = score_buf_win[:nd, : plan.tile]
+         scores(
+-            out=sc_win,
++            out=sc,
++            out_win=sc_win,
+             lo=entmax_base,
+             fit=entmax_fit,
+-            width=plan.tile,
+-            rel=True,
+-            fit_sel=1,
++            width=W,
++            rel=False,
++            fit_sel=0,
+         )
+         entmax(scores=sc_win, block_w=plan.tile, has_win=True, fit_sel=1, rel=True)
+-
+-    # The full-width companion is required for rows outside the 128-column window.
+-    scores(
+-        out=sc,
+-        lo=ent_base,
+-        fit=entmax_fit if plan.rel else sc,
+-        width=W,
+-        rel=False,
+-        fit_sel=2 if plan.rel else 0,
+-    )
++    else:
++        scores(
++            out=sc,
++            lo=ent_base,
++            fit=sc,
++            width=W,
++            rel=False,
++            fit_sel=0,
++        )
+     if not plan.rel:
+         entmax(
+             scores=sc,
+diff -ruN a/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py b/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
+--- a/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
++++ b/sglang/python/sglang/srt/layers/attention/unlimited_ocr_v2_backend.py
+@@ -1447,8 +1447,9 @@
+             return out.zero_()
+ 
+         if save_kv_cache:
+-            self.kv_pool.set_kv_buffer(layer, forward_batch.out_cache_loc, k, v)
+-            self.kv_pool.set_index_k_buffer(layer, forward_batch.out_cache_loc, idx_k)
++            self.kv_pool.set_fused_kv_index_buffer(
++                layer, forward_batch.out_cache_loc, k, v, idx_k, None
++            )
+ 
+         topk_idx, blk_bias, _ = self._route(layer_id, idx_q, head_cls)
+         num_kv_heads = layer.tp_k_head_num
+diff -ruN a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3_down.json b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3_down.json
+--- a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3_down.json
++++ b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3_down.json
+@@ -0,0 +1,65 @@
++{
++  "1": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3,
++    "USE_TMA": true
++  },
++  "8": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3,
++    "USE_TMA": true
++  },
++  "16": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3,
++    "USE_TMA": true
++  },
++  "32": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3,
++    "USE_TMA": false
++  },
++  "64": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 2,
++    "USE_TMA": true
++  },
++  "256": {
++    "BLOCK_SIZE_M": 32,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 2,
++    "USE_TMA": true
++  },
++  "1024": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3,
++    "USE_TMA": true
++  }
++}
+\ No newline at end of file
+diff -ruN a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
+--- a/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
++++ b/sglang/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_8_0/E=64,N=896,device_name=NVIDIA_H100_80GB_HBM3.json
+@@ -0,0 +1,58 @@
++{
++  "1": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 32,
++    "BLOCK_SIZE_K": 128,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "8": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "16": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "32": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "64": {
++    "BLOCK_SIZE_M": 16,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "256": {
++    "BLOCK_SIZE_M": 32,
++    "BLOCK_SIZE_N": 64,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  },
++  "1024": {
++    "BLOCK_SIZE_M": 64,
++    "BLOCK_SIZE_N": 128,
++    "BLOCK_SIZE_K": 64,
++    "GROUP_SIZE_M": 1,
++    "num_warps": 4,
++    "num_stages": 3
++  }
++}
+diff -ruN a/sglang/python/sglang/srt/models/deepseek_ocr.py b/sglang/python/sglang/srt/models/deepseek_ocr.py
+--- a/sglang/python/sglang/srt/models/deepseek_ocr.py
++++ b/sglang/python/sglang/srt/models/deepseek_ocr.py
+@@ -541,6 +541,24 @@
+         """Chunked SDPA over the query axis; every chunk attends to all keys."""
+         B, heads, q_len, _ = q.shape
+         k_h, k_w = rel_h.size(3), rel_w.size(4)
++        if (
++            q.is_cuda
++            and q.dtype
++            == k.dtype
++            == v.dtype
++            == rel_h.dtype
++            == rel_w.dtype
++            == torch.bfloat16
++            and q.shape[-1] == 64
++            and q.shape == k.shape == v.shape
++            and q.stride() == k.stride() == v.stride()
++            and q.stride(-1) == 1
++            and q_len == k_h * k_w
++            and k_h == k_w
++        ):
++            from sglang.kernels.ops.attention.sam_attention import sam_attention
++
++            return sam_attention(q, k, v, rel_h, rel_w)
+         bias_bytes = B * heads * q_len * k_h * k_w * rel_h.element_size()
+ 
+         def bias_for(s: int, e: int) -> torch.Tensor:
+diff -ruN a/sglang/python/sglang/srt/models/deepseek.py b/sglang/python/sglang/srt/models/deepseek.py
+--- a/sglang/python/sglang/srt/models/deepseek.py
++++ b/sglang/python/sglang/srt/models/deepseek.py
+@@ -118,6 +118,8 @@
+         super().__init__()
+         self.config = config
+         self.tp_size = get_parallel().tp_size
++        self._shared_gate_fusion_allowed = quant_config is None and self.tp_size == 1
++        self.register_buffer("_shared_gate_weight", None, persistent=False)
+         self.n_routed_experts = config.n_routed_experts
+         self.top_k = config.num_experts_per_tok
+         if self.tp_size > self.n_routed_experts:
+@@ -165,6 +167,28 @@
+                 prefix=add_prefix("shared_experts", prefix),
+             )
+ 
++    @torch.no_grad()
++    def fuse_shared_gate_projection(self) -> None:
++        """Pack the shared expert and router inputs, preserving parameter views."""
++        if not self._shared_gate_fusion_allowed or self.config.n_shared_experts is None:
++            return
++        shared = self.shared_experts.gate_up_proj.weight
++        gate = self.gate.weight
++        if not (
++            shared.is_cuda
++            and gate.device == shared.device
++            and shared.dtype == torch.bfloat16
++            and gate.dtype == torch.bfloat16
++            and (shared.shape[0] // 2) % 16 == 0
++            and (shared.shape[0] + gate.shape[0]) % 16 == 0
++        ):
++            return
++        self._shared_gate_width = shared.shape[0]
++        packed = torch.cat((shared, gate), dim=0)
++        shared.data = packed[: self._shared_gate_width]
++        gate.data = packed[self._shared_gate_width :]
++        self._shared_gate_weight = packed
++
+     def pack_params(self):
+         w1 = []
+         w2 = []
+@@ -187,10 +211,24 @@
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         num_tokens, hidden_dim = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_dim)
+-        if self.config.n_shared_experts is not None:
+-            shared_output = self.shared_experts(hidden_states)
+-        # router_logits: (num_tokens, n_experts)
+-        router_logits, _ = self.gate(hidden_states)
++        if (
++            self._shared_gate_weight is not None
++            and hidden_states.is_cuda
++            and num_tokens <= 128
++        ):
++            from sglang.kernels.ops.activation.strided_silu import silu_and_mul_strided
++
++            shared, router_logits = torch.nn.functional.linear(
++                hidden_states, self._shared_gate_weight
++            ).split((self._shared_gate_width, self.n_routed_experts), dim=-1)
++            shared_output, _ = self.shared_experts.down_proj(
++                silu_and_mul_strided(shared)
++            )
++        else:
++            if self.config.n_shared_experts is not None:
++                shared_output = self.shared_experts(hidden_states)
++            # router_logits: (num_tokens, n_experts)
++            router_logits, _ = self.gate(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if _is_cpu and _is_cpu_amx_available:
+             topk_weights, topk_ids, _ = topk_output
+diff -ruN a/sglang/python/sglang/srt/models/unlimited_ocr_v2.py b/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
+--- a/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
++++ b/sglang/python/sglang/srt/models/unlimited_ocr_v2.py
+@@ -12,6 +12,7 @@
+ from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
+     apply_page2d_rope_pair,
+ )
++from sglang.kernels.ops.attention.unlimited_ocr_dash.norm_rope import try_norm_rope
+ from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
+ from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
+ from sglang.srt.layers.linear import (
+@@ -59,6 +60,8 @@
+         sparse_cfg = config.sparse_attention_config
+         tp_size = get_parallel().tp_size
+         self.hidden_size = config.hidden_size
++        self._fuse_input_projections = quant_config is None and tp_size == 1
++        self.register_buffer("_input_projection_weight", None, persistent=False)
+         self.total_num_heads = config.num_attention_heads
+         assert self.total_num_heads % tp_size == 0
+         self.num_heads = self.total_num_heads // tp_size
+@@ -70,9 +73,9 @@
+         self.idx_head_dim = int(sparse_cfg.get("sparse_index_dim", 128))
+         # sparse_num_index_heads is forced to 1 for the DASH router: the stride-0
+         # expand the attend relies on only holds for a single-head router.
+-        assert int(sparse_cfg.get("sparse_num_index_heads", 1)) == 1, (
+-            "the DASH router is single-head; sparse_num_index_heads must be 1"
+-        )
++        assert (
++            int(sparse_cfg.get("sparse_num_index_heads", 1)) == 1
++        ), "the DASH router is single-head; sparse_num_index_heads must be 1"
+ 
+         # main attention heads are sharded independently of the single router head
+         self.q_proj = ColumnParallelLinear(
+@@ -137,6 +140,30 @@
+             prefix=add_prefix("attn", prefix),
+         )
+ 
++    @torch.no_grad()
++    def fuse_input_projections(self) -> None:
++        """Pack the five BF16 projections without duplicating weight storage."""
++        if not (
++            self._fuse_input_projections
++            and self.q_proj.weight.is_cuda
++            and self.q_proj.weight.dtype == torch.bfloat16
++        ):
++            return
++        projections = (
++            self.q_proj,
++            self.k_proj,
++            self.v_proj,
++            self.index_q_proj,
++            self.index_k_proj,
++        )
++        self._input_projection_sizes = tuple(p.weight.shape[0] for p in projections)
++        packed = torch.cat([p.weight for p in projections], dim=0)
++        offset = 0
++        for projection, size in zip(projections, self._input_projection_sizes):
++            projection.weight.data = packed[offset : offset + size]
++            offset += size
++        self._input_projection_weight = packed
++
+     def forward(
+         self,
+         positions: torch.Tensor,
+@@ -146,27 +173,57 @@
+         """Project q/k/v and index branches, apply page2d RoPE, then attend."""
+         backend = get_attn_backend()
+         num_tokens = hidden_states.shape[0]
+-        q, _ = self.q_proj(hidden_states)
+-        k, _ = self.k_proj(hidden_states)
+-        v, _ = self.v_proj(hidden_states)
+-        idx_q, _ = self.index_q_proj(hidden_states)
+-        idx_k, _ = self.index_k_proj(hidden_states)
+-        idx_q = self.index_q_norm(idx_q.view(-1, 1, self.idx_head_dim)).view(
+-            num_tokens, self.idx_head_dim
+-        )
+-        idx_k = self.index_k_norm(idx_k.view(-1, 1, self.idx_head_dim)).view(
+-            num_tokens, self.idx_head_dim
+-        )
+-
++        if self._input_projection_weight is not None:
++            projected = torch.nn.functional.linear(
++                hidden_states, self._input_projection_weight
++            )
++            q, k, v, idx_q, idx_k = projected.split(
++                self._input_projection_sizes, dim=-1
++            )
++        else:
++            q, _ = self.q_proj(hidden_states)
++            k, _ = self.k_proj(hidden_states)
++            v, _ = self.v_proj(hidden_states)
++            idx_q, _ = self.index_q_proj(hidden_states)
++            idx_k, _ = self.index_k_proj(hidden_states)
+         # page2d: one cos/sin table per branch per step, shared by all layers.
+         # No 1D-rope fallback; a step with no coordinates is the dummy run.
+         cs_main = backend.cos_sin("main", q.dtype)
++        transformed = None
+         if cs_main is not None:
+-            q, k = apply_page2d_rope_pair(q, k, cs_main[0], cs_main[1], self.head_dim)
+             cs_idx = backend.cos_sin("index", idx_q.dtype)
+-            idx_q, idx_k = apply_page2d_rope_pair(
+-                idx_q, idx_k, cs_idx[0], cs_idx[1], self.idx_head_dim
+-            )
++            if (
++                self._input_projection_weight is not None
++                and self.head_dim == 128
++                and self.idx_head_dim == 128
++            ):
++                transformed = try_norm_rope(
++                    q,
++                    k,
++                    idx_q,
++                    idx_k,
++                    self.index_q_norm.weight,
++                    self.index_k_norm.weight,
++                    cs_main[0],
++                    cs_main[1],
++                    cs_idx[0],
++                    cs_idx[1],
++                    self.index_q_norm.variance_epsilon,
++                )
++        if transformed is not None:
++            q, k, idx_q, idx_k = transformed
++        else:
++            # Keep strided projection slices as views; Gemma RMSNorm accepts
++            # a strided row axis without a three-dimensional reshape.
++            idx_q = self.index_q_norm(idx_q)
++            idx_k = self.index_k_norm(idx_k)
++            if cs_main is not None:
++                q, k = apply_page2d_rope_pair(
++                    q, k, cs_main[0], cs_main[1], self.head_dim
++                )
++                idx_q, idx_k = apply_page2d_rope_pair(
++                    idx_q, idx_k, cs_idx[0], cs_idx[1], self.idx_head_dim
++                )
+ 
+         attn_out = self.attn(
+             q,
+@@ -518,7 +575,8 @@
+     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
+         """Remap checkpoint keys (see ``_rewrite_v2_names``) and load all params."""
+         clear_sam_rel_pos_cache()
+-        # Only the MLP is fused; attention keeps separate q/k/v (see __init__).
++        # Checkpoint projection names stay separate; attention weights are
++        # packed only after all parameters have been loaded.
+         stacked_params_mapping = [
+             (".gate_up_proj", ".gate_proj", 0),
+             (".gate_up_proj", ".up_proj", 1),
+@@ -571,7 +629,12 @@
+         self.post_load_weights()
+ 
+     def post_load_weights(self):
+-        """CPU-AMX repacking for the MoE experts; no-op on GPU."""
++        """Pack input projections and apply CPU-AMX MoE repacking when needed."""
++        for layer in self.model.model.layers:
++            layer.self_attn.fuse_input_projections()
++            if isinstance(layer.mlp, DeepseekMoE):
++                layer.mlp.fuse_shared_gate_projection()
++
+         from sglang.srt.utils import cpu_has_amx_support, is_cpu
+ 
+         if not (is_cpu() and cpu_has_amx_support()):
