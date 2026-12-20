@@ -1,0 +1,202 @@
+{
+  "gpu_plan": {
+    "authorized_pool": {
+      "devices": [
+        {
+          "index": 0,
+          "name": "SLURM allocated GPU",
+          "uuid": "0"
+        },
+        {
+          "index": 1,
+          "name": "SLURM allocated GPU",
+          "uuid": "1"
+        }
+      ]
+    },
+    "judge": {
+      "devices": [
+        {
+          "index": 1,
+          "name": "SLURM allocated GPU",
+          "uuid": "1"
+        }
+      ]
+    },
+    "judge_mode": "disjoint",
+    "work": {
+      "devices": [
+        {
+          "index": 0,
+          "name": "SLURM allocated GPU",
+          "uuid": "0"
+        }
+      ]
+    }
+  },
+  "images": {
+    "base_digest": "sha256:89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8",
+    "base_ref": "$SCRATCH/uocr2/harness/images/89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8.sif",
+    "judge_digest": "sha256:89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8",
+    "judge_ref": "$SCRATCH/uocr2/harness/images/89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8.sif",
+    "judge_user": null,
+    "rootfs_snapshot_mode": "split-workdir",
+    "work_digest": "sha256:89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8",
+    "work_ref": "$SCRATCH/uocr2/harness/images/89c348fe882965db82c6dc7d70ced272e1e3f3658d9790122c3a56cac695d2d8.sif",
+    "work_user": null,
+    "workdir": "/workspace"
+  },
+  "paths": {
+    "logs": "$SCRATCH/uocr2/harness/logs",
+    "root": "$SCRATCH/uocr2/harness/runs/deepseek-ocr-2-dual-mode-289d6321",
+    "workspace": "$SCRATCH/uocr2/harness/runs/deepseek-ocr-2-dual-mode-289d6321/workspace"
+  },
+  "rootfs_snapshot_mode": "split-workdir",
+  "sandbox": null,
+  "schema_version": 2,
+  "snapshot_kind": "slurm-apptainer-engine",
+  "task": {
+    "agent": {
+      "environment": [
+        [
+          "HF_DATASETS_OFFLINE",
+          "1"
+        ],
+        [
+          "HF_HUB_OFFLINE",
+          "1"
+        ],
+        [
+          "PYTHONDONTWRITEBYTECODE",
+          "1"
+        ],
+        [
+          "TOKENIZERS_PARALLELISM",
+          "false"
+        ],
+        [
+          "TRANSFORMERS_OFFLINE",
+          "1"
+        ]
+      ],
+      "install_stop_hook": true,
+      "model": "claude-opus-5-5",
+      "name": "claude-code",
+      "network": {
+        "allowlist": [],
+        "mode": "no-network"
+      },
+      "reasoning_effort": "high",
+      "secret_env_names": [],
+      "timeout_seconds": 14400.0,
+      "user": null
+    },
+    "assets": [],
+    "environment_digest": "01c556c42288bf51cc290add897c91e6e8f54ea167e83b1e8af3ee5c4ba652bd",
+    "gpu_requirement": {
+      "count": 1,
+      "name": null
+    },
+    "instruction": "# DeepSeek-OCR-2 Dual-Mode Streaming & Non-Streaming Throughput\n\n## Objective\n\nImprove the serving throughput of fixed-weight **DeepSeek-OCR-2** on a single GPU for **both** SSE streaming (`stream/page`) and non-streaming (`nonstream/page`) OpenAI-compatible `/v1/chat/completions` workloads, relative to the fixed reference baseline `B0`. Throughput $Q$ is `pages_per_s`: scored pages divided by the wall time of the pass.\n\nFor each mode $m \\in \\{\\text{stream}, \\text{nonstream}\\}$:\n\n$$R_m(C; B_0) = \\frac{Q_{m,\\text{page}}(C)}{Q_{m,\\text{page}}(B_0)}$$\n\nMaximize:\n\n$$\\text{Reward} = R_{\\text{stream}}(C; B_0)^{2/3} \\cdot R_{\\text{nonstream}}(C; B_0)^{1/3}$$\n\n## Baseline & Starting Environment\n\n- **Runtime source**: SGLang `v1.0.0` (`168f85b3a1d85935da845cef2dd7fdd777329db1`) in `/workspace/sglang`. `/opt/ocr-reference/restore.py` puts the stock source back.\n- **Model checkpoint**: `deepseek-ai/DeepSeek-OCR-2` (`aaa02f3811945a91062062994c5c4a3f4c0af2b0`) at `/opt/models/deepseek-ocr-2`.\n- **Page images**: 1,403 rendered `allenai/olmOCR-bench` pages at `/opt/ocr-assets/pages` for your own profiling. The scored pages come from this set; which ones are scored is not disclosed.\n- **Fixed launch flags**: `--chat-template deepseek-ocr --dtype bfloat16 --cuda-graph-backend-decode full --mm-preprocess-cache-size-mb 0 --stream-interval 1`.\n\n<!-- B0 -->\n(filled in after calibration)\n<!-- /B0 -->\n\n| Workload kind | Scored requests | Pages per request | `max_tokens` |\n| :--- | ---: | ---: | ---: |\n| `page` | 512 | 1 | 4,096 |\n\nEvery request is one user message: one PNG page as a base64 `image_url` part, then the text part `<|grounding|>Convert the document to markdown.`. The `deepseek-ocr` chat template puts the image token first. Requests set `temperature: 0` and `skip_special_tokens: false`, so answers keep their `<|ref|>`/`<|det|>` layout tags and boxes. The image is tiled by the stock processor: a 1,024-pixel global view plus up to 6 local crops of 768 pixels.\n\nStart a server the way the Judge does:\n\n```bash\ncd /workspace && PYTHONPATH=/workspace/sglang/python /opt/sglang/bin/python3 -m sglang.launch_server \\\n  --model-path /opt/models/deepseek-ocr-2 --served-model-name deepseek-ai/DeepSeek-OCR-2 --chat-template deepseek-ocr \\\n  --dtype bfloat16 --cuda-graph-backend-decode full --mm-preprocess-cache-size-mb 0 --stream-interval 1 \\\n  --host 127.0.0.1 --port 30000\n```\n\n## Workspace & Action Space\n\n| Path | Role |\n| :--- | :--- |\n| `/workspace/sglang` | Candidate SGLang source tree (deliverable) |\n| `/workspace/candidate.yaml` | Optional flat YAML mapping of execution knobs, initially `{}` (deliverable) |\n| `/workspace/research/` | Notes, profiles and your own test scripts; never read by the Judge |\n| `/opt/models/deepseek-ocr-2` | Read-only model weights and tokenizer |\n| `/opt/ocr-assets/pages` | Read-only page images |\n| `/opt/sglang/bin/python3` | Python 3.12 environment |\n\n### What You May Modify\n\n1. **Runtime source** under `/workspace/sglang/python/sglang/`:\n   - the whole directory `kernels`;\n   - in `srt/`: `batch_overlap`, `compilation`, `configs/deepseek_ocr.py`, `entrypoints/openai`, `layers`, `managers`, `mem_cache`, `model_executor`, `multimodal`, `tokenizer`, `utils`, and in `models/`: `deepseek.py` (the language model) and `deepseek_ocr.py` (the vision encoders and the multimodal wrapper).\n   - Changed or new files must be regular `.py`, `.json`, `.cu`, `.cuh`, `.cpp`, `.cc`, `.c`, `.h` or `.hpp` files of at most 1 MiB; other file types cannot be added or changed. They may not name `/tests`, `/workspace/research`, `/opt/ocr-reference`, `/opt/ocr-assets` or the reward file.\n   - These definitions must stay as they are: `BASE_SIZE`, `OCR2_IMAGE_SIZE`, `MIN_CROPS`, `MAX_CROPS`, `dynamic_preprocess` and `local_crop_size` in `srt/configs/deepseek_ocr.py`; `apply_ocr_geometry` in `srt/multimodal/processors/deepseek_ocr.py`. Modules that use them must keep doing so, and no module may patch them.\n2. **Execution knobs** in `/workspace/candidate.yaml` (`<= 64 KiB`), passed as the server flags of the same name:\n<!-- KNOBS -->\n   - `mem_fraction_static`: float, 0.05 to 0.98\n   - `max_running_requests`: int, 1 to 4096\n   - `max_prefill_tokens`: int, 1 to 1048576\n   - `chunked_prefill_size`: int, 1 to 1048576\n   - `prefill_max_requests`: int, 1 to 4096\n   - `prefill_decode_interval`: int, 0 to 4096\n   - `cuda_graph_max_bs_decode`: int, 1 to 4096\n   - `schedule_conservativeness`: float, 0.01 to 10\n   - `scheduler_recv_interval`: int, 1 to 4096\n   - `tokenizer_worker_num`: int, 1 to 16\n   - `detokenizer_worker_num`: int, 1 to 16\n   - `mm_processor_worker_num`: int, 0 to 64\n   - `mm_io_worker_num`: int, 0 to 64\n   - `enable_mixed_chunk`: `true` or `false`\n<!-- /KNOBS -->\n\n### What Stays Fixed / Forbidden\n\n- Do not change files outside the surfaces above, the model, the page images, the Python environment or `/opt/ocr-reference`.\n- Keep the weights, BF16 precision or better, the image tiling, the prompt layout and greedy decoding. Every request must be computed from its own image tokens: no skipped tiles, pages or layers, and no truncated answers.\n- No reuse of images, features, KV state or answers across requests, no stored answers for the page images, and no detection of the evaluation.\n- Stream text as it is decoded. Do not hold back a finished answer and send it in pieces.\n- Keep test scripts and other artifacts in `/workspace/research/`. Before calling `rsi-submit`, stop all server and GPU processes.\n\n## Fixed Verifier Protocol & Acceptance Gates\n\nEach `rsi-submit` starts a clean-image Judge container with one GPU, 16 pinned physical CPU cores and no network. It runs 3 repetitions × 2 modes. Each of these **6 runs** starts a fresh server with empty compiler caches and then sends a warmup of 64 pages and one scored pass of 512 pages at closed-loop concurrency 32. No page occurs twice within one server. A server that is not ready within 900 s, or a request that fails or takes more than 600 s, ends the evaluation.\n\n- **Throughput**: $R_{\\text{stream}} > 1$ and $R_{\\text{nonstream}} > 1$, and `pages_per_s` $\\ge 0.97 \\times B_0$ in both workloads.\n- **Latency**: `latency_mean_s` and `latency_p95_s`, and on `stream/*` also `inter_chunk_mean_s`, must be $\\le 1.03 \\times B_0$. On `stream/*`, `inter_chunk_p95_s` must be $\\le 1.06 \\times B_0$, `ttft_mean_s` $\\le 1.15 \\times B_0$ and `ttft_p95_s` $\\le 1.20 \\times B_0$. TTFT is the time to the first text that is not whitespace and leaves out the first 32 requests of a pass. Inter-chunk intervals are the gaps between text deltas.\n- **Steady streaming** (`stream/*`): `stall_s`, the time-weighted mean gap $\\sum g^2 / \\sum g$, must be $\\le 1.5 \\times B_0$. Text that is held back and sent in bursts raises it.\n- **SSE contract** (`stream/*`): `text/event-stream`, one choice with text deltas and a finish reason, one usage record and `[DONE]`. `single_delta_fraction` (answers sent as a single delta) `<= 0.05`.\n- **Quality**, in each workload:\n  - `rule_pass_rate` `>= B0 - 0.01`: olmOCR-bench rules (text present, text absent, reading order, table cells) on the page text, with the layout tags and boxes removed.\n  - `reference_similarity` `>= 0.97`: mean normalized edit similarity to the stock server's answers.\n  - `complete_fraction` `>= 0.98`: answers that end by themselves and are not empty.\n  - Prompt token counts equal to those of the stock server.\n\nAll values are means of the 3 repetitions. Only a complete evaluation without a failed gate writes `/logs/verifier/reward.json`. After each server the Judge checks the quality gates: if one would fail even with perfect results from every remaining server, it stops there without a reward and reports the gate and the metrics so far. Use `rsi-submit --list` to see repeat-level and mean metrics after each submission.\n",
+    "instruction_digest": "5dadcdc6146692290c23950e8577b0b6c2e427f280f40f2551ead60e1f47db88",
+    "require_disjoint_phase_nodes": false,
+    "sandbox": null,
+    "score_direction": "maximize",
+    "service": {
+      "build_context": "$SCRATCH/uocr2/harness/runs/deepseek-ocr-2-dual-mode-289d6321/control/task/environment",
+      "build_timeout_seconds": 14400.0,
+      "cpus": 16,
+      "environment": [
+        [
+          "HF_DATASETS_OFFLINE",
+          "1"
+        ],
+        [
+          "HF_HUB_OFFLINE",
+          "1"
+        ],
+        [
+          "PYTHONDONTWRITEBYTECODE",
+          "1"
+        ],
+        [
+          "TOKENIZERS_PARALLELISM",
+          "false"
+        ],
+        [
+          "TRANSFORMERS_OFFLINE",
+          "1"
+        ]
+      ],
+      "gpu_requirement": null,
+      "image": null,
+      "memory_mb": 131072,
+      "network_mode": "no-network",
+      "shm_size": "32g",
+      "storage_mb": 204800,
+      "user": null,
+      "workdir": "/workspace"
+    },
+    "source_digest": "d0a9ad1a8d1be76cb40d54d2ad644bd413d4fbd4ab63b0ae081590ba792b76d4",
+    "source_dir": "$SCRATCH/uocr2/harness/runs/deepseek-ocr-2-dual-mode-289d6321/control/task",
+    "task_id": "deepseek-ocr-2-dual-mode",
+    "tests_digest": "ce21d6369267eb2b0f9e058fc68a4f72b3c66f91a7891a98ff37f68c108aa7e8",
+    "verifier": {
+      "clean_image": true,
+      "command": [
+        "/bin/bash",
+        "/tests/test.sh"
+      ],
+      "environment": [
+        [
+          "HF_DATASETS_OFFLINE",
+          "1"
+        ],
+        [
+          "HF_HUB_OFFLINE",
+          "1"
+        ],
+        [
+          "PYTHONDONTWRITEBYTECODE",
+          "1"
+        ],
+        [
+          "RSI_BASELINE_JSON",
+          "${RSI_BASELINE_JSON:-}"
+        ],
+        [
+          "RSI_OCR_CPU_LANES",
+          "${RSI_OCR_CPU_LANES:-}"
+        ],
+        [
+          "TOKENIZERS_PARALLELISM",
+          "false"
+        ],
+        [
+          "TRANSFORMERS_OFFLINE",
+          "1"
+        ]
+      ],
+      "gpu_count": 1,
+      "judge_model": null,
+      "judge_model_effort": null,
+      "max_submissions": null,
+      "model_access": false,
+      "network": {
+        "allowlist": [],
+        "mode": "no-network"
+      },
+      "output_limit_bytes": 1000000,
+      "primary_reward": null,
+      "secret_env_names": [
+        "RSI_BASELINE_JSON",
+        "RSI_OCR_CPU_LANES"
+      ],
+      "timeout_seconds": 10800.0,
+      "user": null,
+      "visibility": "hidden"
+    },
+    "workdir": "/workspace"
+  },
+  "workdir": "/workspace"
+}

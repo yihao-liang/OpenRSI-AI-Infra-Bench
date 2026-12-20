@@ -1,0 +1,16 @@
+{
+  "best_round": "agent-1",
+  "best_score": 1.3026875644098341,
+  "submissions": [
+    {
+      "at": 10339.833,
+      "kind": "agent",
+      "rewards": {
+        "reward": 1.3026875644098341
+      },
+      "round": "agent-1",
+      "score": 1.3026875644098341,
+      "status": "completed"
+    }
+  ]
+}

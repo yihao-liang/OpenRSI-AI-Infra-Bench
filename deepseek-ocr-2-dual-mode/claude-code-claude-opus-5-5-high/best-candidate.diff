@@ -1,0 +1,733 @@
+diff -ruN a/candidate.yaml b/candidate.yaml
+--- a/candidate.yaml
++++ b/candidate.yaml
+@@ -1 +1 @@
+-{}
++tokenizer_worker_num: 8
+diff -ruN a/sglang/python/sglang/srt/configs/deepseek_ocr.py b/sglang/python/sglang/srt/configs/deepseek_ocr.py
+--- a/sglang/python/sglang/srt/configs/deepseek_ocr.py
++++ b/sglang/python/sglang/srt/configs/deepseek_ocr.py
+@@ -2,6 +2,7 @@
+ from dataclasses import dataclass
+ from typing import Any, Dict, List, Optional, Tuple, Union
+ 
++import numpy as np
+ import torch
+ from PIL import Image, ImageOps
+ from torchvision.transforms import InterpolationMode
+@@ -157,6 +158,34 @@
+ 
+         self.transform = T.Compose(transform_pipelines)
+ 
++    def as_uint8(self, img) -> Optional[torch.Tensor]:
++        """Raw CHW uint8 pixels, or None when only the float transform applies.
++
++        Shipping these instead of the transformed floats is exact: the model maps
++        them through `uint8_lut`, built by this very transform, so it recovers the
++        same float values bit for bit at a quarter of the transfer size.
++        """
++        if not self.normalize:
++            return None
++        if isinstance(img, Image.Image):
++            if img.mode != "RGB":
++                return None
++            arr = np.asarray(img)
++            if arr.dtype != np.uint8 or arr.ndim != 3:
++                return None
++            return torch.from_numpy(arr.copy()).permute(2, 0, 1).contiguous()
++        if isinstance(img, torch.Tensor) and img.dtype == torch.uint8 and img.dim() == 3:
++            return img.contiguous()
++        return None
++
++    def uint8_lut(self) -> torch.Tensor:
++        """float32 [256]: this transform applied to every uint8 value."""
++        ramp = np.arange(256, dtype=np.uint8).reshape(1, 256, 1).repeat(3, axis=2)
++        out = self(Image.fromarray(ramp, mode="RGB"))
++        lut = out[:, 0, :]
++        assert torch.equal(lut[0], lut[1]) and torch.equal(lut[0], lut[2])
++        return lut[0].contiguous()
++
+     def __call__(self, img):
+         if isinstance(img, torch.Tensor):
+             x = img
+@@ -297,6 +326,14 @@
+         self.image_transform = ImageTransform(
+             mean=image_mean, std=image_std, normalize=normalize
+         )
++        # Ship raw uint8 pixels (see ImageTransform.as_uint8) when the model can
++        # rebuild the transform exactly: it does for the shared (0.5, 0.5, 0.5)
++        # mean/std of both DeepSeek-OCR checkpoints.
++        self.uint8_pixels = (
++            normalize
++            and tuple(image_mean) == (0.5, 0.5, 0.5)
++            and tuple(image_std) == (0.5, 0.5, 0.5)
++        )
+         self.tokenizer = tokenizer
+         # must set this，padding side with make a difference in batch inference
+         self.tokenizer.padding_side = "left"
+@@ -503,6 +540,31 @@
+ 
+         return prepare
+ 
++    def _transform_pixels(self, img):
++        if self.uint8_pixels:
++            raw = self.image_transform.as_uint8(img)
++            if raw is not None:
++                return raw
++        return self.image_transform(img)
++
++    def _unify_pixel_dtype(self, *lists):
++        """All-uint8 stays uint8; otherwise expand uint8 entries to the float transform."""
++        tensors = [t for lst in lists for t in lst]
++        if all(t.dtype == torch.uint8 for t in tensors):
++            return lists
++        lut = None
++        out = []
++        for lst in lists:
++            conv = []
++            for t in lst:
++                if t.dtype == torch.uint8:
++                    if lut is None:
++                        lut = self.image_transform.uint8_lut()
++                    t = lut[t.long()]
++                conv.append(t)
++            out.append(conv)
++        return tuple(out)
++
+     def tokenize_with_images(
+         self,
+         conversation: str,
+@@ -559,14 +621,16 @@
+                 (self.base_size, self.base_size),
+                 tuple(int(x * 255) for x in self.image_transform.mean),
+             )
+-            images_list.append(self.image_transform(global_view))
++            images_list.append(self._transform_pixels(global_view))
+ 
+             num_width_tiles, num_height_tiles = crop_ratio
+             images_spatial_crop.append([num_width_tiles, num_height_tiles])
+ 
+             if num_width_tiles > 1 or num_height_tiles > 1:
+                 for i in range(len(images_crop_raw)):
+-                    images_crop_list.append(self.image_transform(images_crop_raw[i]))
++                    images_crop_list.append(
++                        self._transform_pixels(images_crop_raw[i])
++                    )
+ 
+             """add image tokens"""
+             num_queries = math.ceil(
+@@ -652,6 +716,12 @@
+             target_ids = target_ids[:-1]
+             images_seq_mask = images_seq_mask[:-1]
+ 
++        images_list, images_crop_list = self._unify_pixel_dtype(
++            images_list, images_crop_list
++        )
++        placeholder_dtype = (
++            images_list[0].dtype if images_list else torch.get_default_dtype()
++        )
+         if len(images_list) == 0:
+             pixel_values = torch.zeros((1, 3, self.base_size, self.base_size))
+             images_spatial_crop = torch.zeros((1, 1), dtype=torch.long)
+@@ -665,7 +735,7 @@
+                 images_crop = torch.stack(images_crop_list, dim=0).unsqueeze(0)
+             else:
+                 images_crop = torch.zeros(
+-                    (1, 3, self.image_size, self.image_size)
++                    (1, 3, self.image_size, self.image_size), dtype=placeholder_dtype
+                 ).unsqueeze(0)
+ 
+         input_ids = input_ids.unsqueeze(0)
+diff -ruN a/sglang/python/sglang/srt/managers/mm_utils.py b/sglang/python/sglang/srt/managers/mm_utils.py
+--- a/sglang/python/sglang/srt/managers/mm_utils.py
++++ b/sglang/python/sglang/srt/managers/mm_utils.py
+@@ -1636,10 +1636,14 @@
+     the payload is never read.
+     """
+     crops = item.model_specific_data.get("has_local_crops")
+-    if not crops:
++    if crops is None:
+         return False
+     if isinstance(crops, torch.Tensor):
+         crops = crops.tolist()
++    if not isinstance(crops, (list, tuple)):
++        crops = [crops]
++    if not crops:
++        return False
+     return not any(bool(c) for c in crops)
+ 
+ 
+diff -ruN a/sglang/python/sglang/srt/managers/scheduler.py b/sglang/python/sglang/srt/managers/scheduler.py
+--- a/sglang/python/sglang/srt/managers/scheduler.py
++++ b/sglang/python/sglang/srt/managers/scheduler.py
+@@ -2234,13 +2234,23 @@
+             tmp_batch, tmp_result = self.result_queue.popleft()
+             self.process_batch_result(tmp_batch, tmp_result)
+ 
++        _trace_path = os.environ.get("SGLANG_OCR_SCHED_TRACE")
++        _trace = [] if _trace_path else None
++        _pc = time.perf_counter
++
+         while True:
+             if self.gracefully_exit:
+                 break
+             self.increment_scheduler_iterations()
+ 
+             # Receive requests
++            if _trace is not None:
++                _t0 = _pc()
++                _nq = len(self.waiting_queue)
+             self.ingest_requests()
++            if _trace is not None:
++                _t1 = _pc()
++                _nin = len(self.waiting_queue) - _nq
+             if self.pause_state.paused:
+                 self._record_scheduler_state_for_paused_engine()
+                 continue
+@@ -2266,7 +2276,23 @@
+             batch = plan.batch_to_run
+             self.cur_batch_for_debug = batch
+ 
++            # A prefill launch can take tens of ms of host time (and its GPU work
++            # longer); stream the decode step already on the GPU first, so its
++            # tokens are not held behind the whole prefill.
++            if (
++                not process_last_batch_early
++                and batch is not None
++                and self.last_batch is not None
++                and self.result_queue
++                and batch.forward_mode.is_extend()
++                and self.last_batch.forward_mode.is_decode()
++            ):
++                pop_and_process()
++                process_last_batch_early = True
++
+             # Launch the current batch
++            if _trace is not None:
++                _t2 = _pc()
+             if batch:
+                 batch_result = self.run_batch(batch)
+                 # Fence result processing behind this forward's shared reads.
+@@ -2275,11 +2301,31 @@
+             else:
+                 batch_result = None
+                 self._sched_idled = True
++            if _trace is not None:
++                _t3 = _pc()
+ 
+             # Process the last batch
+             if self.last_batch:
+                 if not process_last_batch_early:
+                     pop_and_process()
++            if _trace is not None:
++                _trace.append(
++                    (
++                        _t0,
++                        _t1 - _t0,
++                        _nin,
++                        _t2 - _t1,
++                        (batch.forward_mode.name[:3] if batch else "-"),
++                        (batch.batch_size() if batch else 0),
++                        _t3 - _t2,
++                        _pc() - _t3,
++                    )
++                )
++                if len(_trace) >= 2000:
++                    with open(_trace_path, "a") as _f:
++                        for _r in _trace:
++                            _f.write(" ".join(str(_x) for _x in _r) + "\n")
++                    _trace.clear()
+             elif batch is None:
+                 # When the server is idle, do self-check and re-init some states
+                 self.on_idle()
+@@ -3911,6 +3957,8 @@
+             self._prefetch_kvcache(req)
+             if self.uocr_runtime is None:
+                 move([req], self.waiting_queue)
++                if not is_retracted:
++                    self._maybe_encode_mm_ahead(req)
+             elif not self.uocr_runtime.enqueue(
+                 self.waiting_queue, req, is_retracted=is_retracted
+             ):
+@@ -3934,6 +3982,36 @@
+         else:
+             raise ValueError(f"Invalid {self.disaggregation_mode=}")
+ 
++    def _maybe_encode_mm_ahead(self, req: Req) -> None:
++        """Let a model encode a queued request's images on a side stream now,
++        under the running decode, instead of at its prefill."""
++        mm = req.multimodal_inputs
++        if mm is None or not mm.mm_items or req.finished():
++            return
++        encode_ahead = getattr(self, "_mm_encode_ahead_fn", False)
++        if encode_ahead is False:
++            encode_ahead = None
++            if self.tp_size == 1 and get_parallel().pp_size == 1:
++                model = getattr(self.tp_worker.model_runner, "model", None)
++                encode_ahead = getattr(model, "encode_ahead", None)
++            self._mm_encode_ahead_fn = encode_ahead
++        if encode_ahead is None:
++            return
++        try:
++            encode_ahead(mm.mm_items)
++        except Exception:
++            logger.exception("encode-ahead failed; images encode at prefill")
++
++    def _mm_encoded_ahead_ready(self, req: Req) -> bool:
++        mm = req.multimodal_inputs
++        if mm is None or not mm.mm_items:
++            return True
++        fn = getattr(self, "_mm_encode_ahead_fn", None)
++        if not fn:
++            return True
++        ready = getattr(fn.__self__, "encoded_ahead_ready", None)
++        return True if ready is None else ready(mm.mm_items)
++
+     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
+         """Return a validation error as a 400 without running the model."""
+         logger.error(f"{error_msg}, {req.rid=}")
+@@ -4749,6 +4827,13 @@
+                 if bounded_active:
+                     self.policy.mark_admission_skipped(req)
+                 continue
++
++            # Images still encoding ahead on the side stream: keep decoding the
++            # running batch instead of stalling it behind the encoder.
++            if not running_batch.is_empty() and not self._mm_encoded_ahead_ready(req):
++                if bounded_active:
++                    self.policy.mark_admission_skipped(req)
++                continue
+ 
+             # A forward batch runs one pooling mode, so setwise readout requests
+             # (token_indices_to_pool) cannot share a batch with last-token ones.
+diff -ruN a/sglang/python/sglang/srt/models/deepseek_ocr.py b/sglang/python/sglang/srt/models/deepseek_ocr.py
+--- a/sglang/python/sglang/srt/models/deepseek_ocr.py
++++ b/sglang/python/sglang/srt/models/deepseek_ocr.py
+@@ -21,6 +21,7 @@
+ 
+ import copy
+ import logging
++import os
+ from array import array
+ from functools import partial
+ from typing import Iterable, List, Optional, Set, Tuple, Type, TypeAlias, Union
+@@ -39,13 +40,24 @@
+     can_use_window_unpartition_add,
+     window_unpartition_add,
+ )
+-from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config, is_ocr2_config
++from sglang.srt.configs.deepseek_ocr import (
++    MAX_CROPS,
++    MIN_CROPS,
++    DeepseekVLV2Config,
++    ImageTransform,
++    is_ocr2_config,
++)
+ from sglang.srt.layers.quantization import QuantizationConfig
+ from sglang.srt.managers.mm_utils import (
+     general_mm_embed_routine,
+     pad_mm_tokens,
+ )
+-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
++from sglang.srt.managers.mm_schedule import PrefetchedEmbeddingFunc
++from sglang.srt.managers.req_types import (
++    Modality,
++    MultimodalDataItem,
++    MultimodalInputs,
++)
+ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+ from sglang.srt.model_loader.weight_utils import default_weight_loader
+ from sglang.srt.models.deepseek import DeepseekForCausalLM
+@@ -1442,6 +1454,170 @@
+     return decoder_as_encoder
+ 
+ 
++class _OCR2VisionGraphs:
++    """CUDA graphs of the unchanged OCR-2 vision encoder, one per local-crop count.
++
++    Every graph replays exactly the kernels the eager per-image path launches for
++    the same shapes, so embeddings are bit-identical; replay only removes the
++    host-side launch cost of the ~1.5k small kernels of SAM + the Qwen2 encoder.
++    """
++
++    def __init__(self, model: "DeepseekOCRForCausalLM", num_sms: int = 0):
++        self.model = model
++        self.graphs = {}
++        self.pool = None
++        self.failed = set()
++        # >0: capture on a green context of that many SMs, so every replay
++        # (wherever launched) is confined to them and leaves the rest of the
++        # GPU to the decode running concurrently.
++        self.num_sms = num_sms
++        self._green = None
++        self._green_stream = None
++
++    def _capture_stream(self, device):
++        if self.num_sms <= 0:
++            return torch.cuda.Stream(device=device)
++        if self._green_stream is None:
++            try:
++                from torch.cuda.green_contexts import GreenContext
++
++                self._green = GreenContext(num_sms=self.num_sms, device_id=device.index)
++                self._green_stream = self._green.Stream()
++            except Exception:
++                logger.exception("green context unavailable; vision uses all SMs")
++                self.num_sms = 0
++                return torch.cuda.Stream(device=device)
++        return self._green_stream
++
++    def _eager(self, image_ori, patches):
++        return self.model._encode_ocr2_image(image_ori, patches)
++
++    def _capture(self, n_crops: int, device, dtype):
++        g_in = torch.zeros((1, 3, BASE_SIZE_PX, BASE_SIZE_PX), device=device, dtype=dtype)
++        c_in = (
++            torch.zeros((n_crops, 3, CROP_SIZE_PX, CROP_SIZE_PX), device=device, dtype=dtype)
++            if n_crops
++            else None
++        )
++        side = self._capture_stream(device)
++        side.wait_stream(torch.cuda.current_stream(device))
++        with torch.cuda.stream(side), torch.no_grad():
++            for _ in range(2):
++                self._eager(g_in, c_in)
++        torch.cuda.current_stream(device).wait_stream(side)
++        if self.pool is None:
++            self.pool = torch.cuda.graph_pool_handle()
++        graph = torch.cuda.CUDAGraph()
++        with torch.no_grad(), torch.cuda.graph(graph, pool=self.pool, stream=side):
++            out = self._eager(g_in, c_in)
++        return graph, g_in, c_in, out
++
++    def encode(self, image_ori: torch.Tensor, patches: Optional[torch.Tensor]):
++        n_crops = 0 if patches is None else int(patches.shape[0])
++        key = n_crops
++        if (
++            key in self.failed
++            or tuple(image_ori.shape) != (1, 3, BASE_SIZE_PX, BASE_SIZE_PX)
++            or (
++                patches is not None
++                and tuple(patches.shape[1:]) != (3, CROP_SIZE_PX, CROP_SIZE_PX)
++            )
++        ):
++            return self._eager(image_ori, patches)
++        if not self.graphs:
++            # Every crop count the processor can emit (none, or MIN..MAX_CROPS):
++            # capturing them all up front keeps captures out of later prefills.
++            for k in [0] + list(range(MIN_CROPS, MAX_CROPS + 1)):
++                if k not in self.graphs and k not in self.failed:
++                    try:
++                        self.graphs[k] = self._capture(
++                            k, image_ori.device, image_ori.dtype
++                        )
++                    except Exception:
++                        logger.exception(
++                            "OCR-2 vision graph capture failed; running eagerly"
++                        )
++                        self.failed.add(k)
++        entry = self.graphs.get(key)
++        if entry is None:
++            try:
++                entry = self._capture(n_crops, image_ori.device, image_ori.dtype)
++            except Exception:
++                logger.exception("OCR-2 vision graph capture failed; running eagerly")
++                self.failed.add(key)
++                return self._eager(image_ori, patches)
++            self.graphs[key] = entry
++        graph, g_in, c_in, out = entry
++        g_in.copy_(image_ori)
++        if c_in is not None:
++            c_in.copy_(patches)
++        graph.replay()
++        return out.clone()
++
++
++class _OCR2EarlyEmbeddings(PrefetchedEmbeddingFunc):
++    """Image embeddings encoded on a side stream when a request arrives.
++
++    The scheduler calls ``encode_ahead`` as soon as a request is queued, so the
++    vision encoder runs under the decode steps of running requests; prefill then
++    takes the held embedding (after waiting on its event) instead of encoding.
++    """
++
++    MAX_HELD = 512
++
++    def __init__(self, model: "DeepseekOCRForCausalLM"):
++        self.model = model
++        self.held = {}
++        self.stream = None
++
++    def __call__(self, items):
++        return self.model.get_image_feature(items)
++
++    def has_prefetched(self) -> bool:
++        return bool(self.held)
++
++    def prefetched(self, item_key, token_count):
++        if item_key is None:
++            return None
++        entry = self.held.pop(item_key, None)
++        if entry is None:
++            return None
++        emb, event = entry
++        if emb.shape[0] != token_count:
++            return None
++        torch.cuda.current_stream(emb.device).wait_event(event)
++        return emb
++
++    def ready(self, items) -> bool:
++        for item in items:
++            entry = self.held.get(item.cache_key)
++            if entry is not None and not entry[1].query():
++                return False
++        return True
++
++    def encode_ahead(self, items, device) -> None:
++        if self.stream is None:
++            self.stream = torch.cuda.Stream(device=device)
++        for item in items:
++            if not item.is_modality(Modality.IMAGE):
++                continue
++            key = item.cache_key
++            if key is None or key in self.held:
++                continue
++            with torch.cuda.stream(self.stream):
++                emb = self.model._encode_items_ocr2([item], device=device)
++                event = torch.cuda.Event()
++                event.record(self.stream)
++            self.held[key] = (emb, event)
++            while len(self.held) > self.MAX_HELD:
++                self.held.pop(next(iter(self.held)))
++
++
++_ENCODE_AHEAD = os.environ.get("SGLANG_OCR_ENCODE_AHEAD", "0") == "1"
++BASE_SIZE_PX = 1024
++CROP_SIZE_PX = 768
++
++
+ def _fused_moe_text_config(hf_config):
+     """Return the nested fusable MoE config, or None for other branches."""
+     text_config = hf_config.text_config
+@@ -1548,6 +1724,17 @@
+             downsample_ratio=self.projector_config.downsample_ratio,
+         )
+ 
++        self._upload_stream = None
++        self._upload_events = {}
++        self._vision_graphs = (
++            _OCR2VisionGraphs(
++                self, num_sms=int(os.environ.get("SGLANG_OCR_VISION_SMS", "0"))
++            )
++            if self.is_ocr2
++            else None
++        )
++        self.early_embeddings = _OCR2EarlyEmbeddings(self) if self.is_ocr2 else None
++
+     @staticmethod
+     def _collect_mm_flag(
+         items: List[MultimodalDataItem], flag_name: str
+@@ -1724,12 +1911,131 @@
+ 
+         return images_in_this_batch
+ 
++    def _encode_ocr2_image(
++        self, image_ori: torch.Tensor, patches: Optional[torch.Tensor]
++    ) -> torch.Tensor:
++        """The OCR-2 branch of `_pixel_values_to_embedding` for one image."""
++        global_features = self._encode_ocr2_features(image_ori)
++        if patches is not None:
++            local_features = self._encode_ocr2_features(patches)
++            return torch.cat(
++                [local_features, global_features, self.view_seperator[None, :]], dim=0
++            )
++        return torch.cat([global_features, self.view_seperator[None, :]], dim=0)
++
++    def _pixels_as(self, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
++        """Pixels in `dtype`; raw uint8 pixels go through the processor's own
++        transform table first, giving exactly the floats it would have sent."""
++        if x.dtype == torch.uint8:
++            lut = getattr(self, "_uint8_lut", None)
++            if lut is None or lut.device != x.device:
++                lut = ImageTransform(
++                    mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5), normalize=True
++                ).uint8_lut()
++                lut = lut.to(x.device)
++                self._uint8_lut = lut
++            x = lut.index_select(0, x.reshape(-1).to(torch.int32)).view(x.shape)
++        return x.type(dtype)
++
++    def _encode_items_ocr2(
++        self, mm_items: List[MultimodalDataItem], device=None
++    ) -> torch.Tensor:
++        """Per-item OCR-2 encode through the vision graphs (same values as the
++        eager loop in `_process_image_input`)."""
++        target_dtype = next(self.sam_model.parameters()).dtype
++        if device is None:
++            device = next(self.sam_model.parameters()).device
++        has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
++        outs = []
++        with torch.no_grad():
++            for idx, item in enumerate(mm_items):
++                event = self._upload_events.pop(id(item), None)
++                if event is not None:
++                    torch.cuda.current_stream(device).wait_event(event)
++                pixel_values = self._pixels_as(
++                    item.feature.to(device, non_blocking=True).unsqueeze(0),
++                    target_dtype,
++                )
++                images_crop = self._pixels_as(
++                    item.images_crop.to(device, non_blocking=True).unsqueeze(0),
++                    target_dtype,
++                )
++                images_spatial_crop = item.images_spatial_crop
++                if images_spatial_crop.dim() == 2:
++                    images_spatial_crop = images_spatial_crop.unsqueeze(0)
++                assert images_crop.dim() == 6
++                for jdx in range(images_spatial_crop.size(0)):
++                    patches = images_crop[jdx][0].to(torch.bfloat16)
++                    image_ori = pixel_values[jdx]
++                    use_local_crops = (
++                        has_local_crops[idx]
++                        if has_local_crops is not None
++                        else torch.sum(patches).item() != 0
++                    )
++                    outs.append(
++                        self._vision_graphs.encode(
++                            image_ori, patches if use_local_crops else None
++                        )
++                    )
++        return torch.cat(outs, dim=0).type(target_dtype)
++
++    def encode_ahead(self, mm_items: List[MultimodalDataItem]) -> None:
++        """Called by the scheduler when a request is queued.
++
++        Uploads the request's pixels on a copy stream right away. A pageable
++        host-to-device copy blocks the host until every earlier kernel on its
++        stream is done, so issuing it at prefill on the forward stream would stall
++        the scheduler behind the running decode (and the previous image's
++        encoder); on an idle stream it costs only the copy itself.
++        """
++        if self.early_embeddings is None or _is_cpu:
++            return
++        device = next(self.sam_model.parameters()).device
++        if device.type != "cuda":
++            return
++        if _ENCODE_AHEAD:
++            self.early_embeddings.encode_ahead(mm_items, device)
++            return
++        if self._upload_stream is None:
++            self._upload_stream = torch.cuda.Stream(device=device)
++        uploaded = False
++        with torch.cuda.stream(self._upload_stream):
++            for item in mm_items:
++                if not item.is_modality(Modality.IMAGE):
++                    continue
++                for name in ("feature", "images_crop"):
++                    t = getattr(item, name, None)
++                    if isinstance(t, torch.Tensor) and t.device != device:
++                        setattr(item, name, t.to(device, non_blocking=True))
++                        uploaded = True
++        if uploaded:
++            event = torch.cuda.Event()
++            event.record(self._upload_stream)
++            for item in mm_items:
++                self._upload_events[id(item)] = event
++            # Entries of requests that never reach prefill (aborts) only hold a
++            # completed event; keep the map bounded.
++            while len(self._upload_events) > 4096:
++                self._upload_events.pop(next(iter(self._upload_events)))
++
++    def encoded_ahead_ready(self, mm_items: List[MultimodalDataItem]) -> bool:
++        if self.early_embeddings is None:
++            return True
++        return self.early_embeddings.ready(mm_items)
++
+     def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
+         target_dtype = (
+             next(self.sam_model.parameters()).dtype
+             if self.is_ocr2
+             else self.vision_model.dtype
+         )
++        if (
++            self.is_ocr2
++            and not _is_cpu
++            and target_dtype == torch.bfloat16
++            and next(self.sam_model.parameters()).is_cuda
++        ):
++            return self._encode_items_ocr2(mm_items)
+         has_local_crops = self._collect_mm_flag(mm_items, "has_local_crops")
+ 
+         # Different images may have a different number of local crop patches
+@@ -1738,12 +2044,10 @@
+         # and concatenate the resulting feature sequences.
+         vision_feature_lists: List[torch.Tensor] = []
+         for idx, item in enumerate(mm_items):
+-            pixel_values = item.feature.unsqueeze(0).type(target_dtype)
+-            images_crop = (
+-                item.images_crop.unsqueeze(0)
+-                .type(target_dtype)
+-                .to(device=pixel_values.device)
+-            )
++            pixel_values = self._pixels_as(item.feature.unsqueeze(0), target_dtype)
++            images_crop = self._pixels_as(
++                item.images_crop.unsqueeze(0), target_dtype
++            ).to(device=pixel_values.device)
+             images_spatial_crop = item.images_spatial_crop.type(torch.long).to(
+                 device=pixel_values.device
+             )
+@@ -1817,6 +2121,11 @@
+             language_model=self.model,
+             multimodal_model=self,
+             positions=positions,
++            data_embedding_funcs=(
++                {Modality.IMAGE: self.early_embeddings}
++                if self.early_embeddings is not None
++                else None
++            ),
+         )
+ 
+         return hidden_states
+diff -ruN a/sglang/python/sglang/srt/multimodal/processors/deepseek_ocr.py b/sglang/python/sglang/srt/multimodal/processors/deepseek_ocr.py
+--- a/sglang/python/sglang/srt/multimodal/processors/deepseek_ocr.py
++++ b/sglang/python/sglang/srt/multimodal/processors/deepseek_ocr.py
+@@ -1,4 +1,5 @@
+-from typing import List, Union
++import asyncio
++from typing import ClassVar, List, Union
+ 
+ from sglang.srt.configs.deepseek_ocr import is_ocr2_config, local_crop_size
+ from sglang.srt.managers.req_types import MultimodalProcessorOutput
+@@ -9,6 +10,19 @@
+ )
+ 
+ 
++class DeepseekOCRProcessorOutput(MultimodalProcessorOutput):
++    """Processor output whose crop tiles go over SHM, not pickled inline."""
++
++    shm_model_specific_data: ClassVar[bool] = True
++
++
++def _set_identities(mm_items) -> None:
++    # Content hashes (pad values / cache keys) computed here, in the tokenizer
++    # worker, instead of on the scheduler's critical path.
++    for item in mm_items:
++        item.set_pad_value()
++
++
+ def apply_ocr_geometry(processor, hf_config) -> None:
+     """Patch a checkpoint's local-crop geometry onto an already-built HF processor.
+ 
+@@ -44,8 +58,11 @@
+         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
+             base_output, self.mm_tokens
+         )
++        await asyncio.get_running_loop().run_in_executor(
++            None, _set_identities, mm_items
++        )
+ 
+-        return MultimodalProcessorOutput(
++        return DeepseekOCRProcessorOutput(
+             mm_items=mm_items,
+             input_ids=input_ids.tolist(),
+             im_token_id=self.mm_tokens.image_token_id,

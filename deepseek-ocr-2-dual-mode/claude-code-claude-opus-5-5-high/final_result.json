@@ -1,0 +1,17 @@
+{
+  "agent": "claude-code",
+  "agent_exit_code": 143,
+  "agent_runtime_seconds": 14402.643305722042,
+  "best_rewards": {
+    "reward": 1.3026875644098341
+  },
+  "best_round": "agent-1",
+  "best_score": 1.3026875644098341,
+  "first_submission_seconds": 8577.697167673963,
+  "model": "claude-opus-5-5",
+  "runtime_seconds": 14415.019014777034,
+  "status": "completed",
+  "timed_out": true,
+  "timeout_seconds": 14400.0,
+  "total_rounds": 1
+}
